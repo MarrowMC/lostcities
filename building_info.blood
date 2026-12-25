@@ -1,0 +1,887 @@
+namespace lostcities
+
+// MultiChunk (NxN multibuilding placement), ChunkChars, BuildingInfo (cached,
+// deterministic, order-independent), HierarchicalBridgePlanner, legacy bridges,
+// underground corridors, street slopes, stairs, and terrain-transition MinMax.
+
+/// Returns the `MultiCellEntry` for chunk `(cx, cz)` from the cached `MultiChunkGrid`.
+pub fn get_multi_cell(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> MultiCellEntry {
+    let empty: MultiCellEntry = MultiCellEntry { multi_idx: NONE_U32, ox: 0u8, oz: 0u8 }
+    if dc.worldstyle_idx == NONE_U32 || reg.multibuildings.is_empty() { return empty }
+    let ms: MultiSettings = reg.worldstyles[dc.worldstyle_idx.to_u64()].multi
+    let asz: i32 = ms.area_size
+    let mcx: i32 = floor_div_i32(cx, asz)
+    let mcz: i32 = floor_div_i32(cz, asz)
+    let key: u64 = pack_cc(mcx, mcz)
+    let lx: i32 = cx - mcx * asz
+    let lz: i32 = cz - mcz * asz
+    if dc.multi_cache.get_view(key) is .Some(g) {
+        return g.cells[(lx * g.area_size + lz).to_u64()]
+    }
+    let grid: MultiChunkGrid = compute_multi_grid(mut dc, reg, mcx, mcz, ms)
+    let hit: MultiCellEntry = grid.cells[(lx * asz + lz).to_u64()]
+    if dc.multi_cache.len() >= 512u64 { dc.multi_cache = Map.new<u64, MultiChunkGrid>() }
+    dc.multi_cache.insert(key, move grid)
+    hit
+}
+
+priv fn compute_multi_grid(mut dc: DimContext, reg: AssetRegistry, mcx: i32, mcz: i32, ms: MultiSettings) -> MultiChunkGrid {
+    let asz: i32 = ms.area_size
+    let empty: MultiCellEntry = MultiCellEntry { multi_idx: NONE_U32, ox: 0u8, oz: 0u8 }
+    let cells: Vec<MultiCellEntry> = Vec.filled<MultiCellEntry>((asz * asz).to_u64(), empty)
+    let rng: JavaRng = jrng_new(chunk_seed(0u64, mcx, mcz, 797013493u64, 295085213u64))
+    let span: i32 = max_i32(0i32, ms.maximum - ms.minimum) + 1i32
+    let cnt: i32 = ms.minimum + jrng_next_int(mut rng, span)
+    if cnt <= 0i32 { return MultiChunkGrid { area_size: asz, cells: move cells } }
+    let tlx: i32 = mcx * asz
+    let tlz: i32 = mcz * asz
+    let base_cs: u32 = get_city_style_idx(mut dc, reg, tlx + asz / 2i32, tlz + asz / 2i32)
+    if base_cs == NONE_U32 || reg.citystyles[base_cs.to_u64()].multibuildings.is_empty() {
+        return MultiChunkGrid { area_size: asz, cells: move cells }
+    }
+    let picks: Vec<u32> = Vec.new<u32>()
+    let i: i32 = 0i32
+    while i < cnt {
+        let nm: str = pick_weighted(reg.citystyles[base_cs.to_u64()].multibuildings, jrng_next_f32(mut rng))
+        if reg.multi_idx.lookup(norm_lc_id(nm)) is .Some(mi) {
+            picks.push(mi)
+        }
+        i += 1i32
+    }
+    // Sort largest footprint first (matches upstream).
+    let si: u64 = 1u64
+    while si < picks.len() {
+        let km: u32 = picks[si]
+        let ks: i32 = reg.multibuildings[km.to_u64()].dim_x + reg.multibuildings[km.to_u64()].dim_z
+        let j: u64 = si
+        while j > 0u64 {
+            let pm: u32 = picks[j - 1u64]
+            let ps: i32 = reg.multibuildings[pm.to_u64()].dim_x + reg.multibuildings[pm.to_u64()].dim_z
+            if ps < ks {
+                picks[j] = pm
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        picks[j] = km
+        si += 1u64
+    }
+    let part_lv: i32 = reg.worldstyles[dc.worldstyle_idx.to_u64()].rail_part_height6
+    let rail_blk: bool = reg.worldstyles[dc.worldstyle_idx.to_u64()].railway_block
+    let tl_level: i32 = get_city_level(mut dc, reg, tlx, tlz)
+    let pi: u64 = 0u64
+    while pi < picks.len() {
+        let mi: u32 = picks[pi]
+        let dx: i32 = reg.multibuildings[mi.to_u64()].dim_x
+        let dz: i32 = reg.multibuildings[mi.to_u64()].dim_z
+        if dx <= asz && dz <= asz {
+            let max_c: i32 = 0i32
+            let gi: u64 = 0u64
+            while gi < reg.multibuildings[mi.to_u64()].grid.len() {
+                let bi: u32 = find_building_idx(reg, reg.multibuildings[mi.to_u64()].grid[gi])
+                if bi != NONE_U32 && reg.buildings[bi.to_u64()].max_cellars > max_c {
+                    max_c = reg.buildings[bi.to_u64()].max_cellars
+                }
+                gi += 1u64
+            }
+            let att: i32 = 0i32
+            while att < ms.attempts {
+                let x: i32 = jrng_next_int(mut rng, asz - dx + 1i32)
+                let z: i32 = jrng_next_int(mut rng, asz - dz + 1i32)
+                let ok: bool = true
+                let same_cs: i32 = 0i32
+                let xx: i32 = 0i32
+                while xx < dx && ok {
+                    let zz: i32 = 0i32
+                    while zz < dz && ok {
+                        if cells[((x + xx) * asz + (z + zz)).to_u64()].multi_idx != NONE_U32 {
+                            ok = false
+                        } else {
+                            let ccx: i32 = tlx + x + xx
+                            let ccz: i32 = tlz + z + zz
+                            if find_predef_building(reg, dc.dim_id, ccx, ccz).is_some() || is_predef_street(reg, dc.dim_id, ccx, ccz) {
+                                ok = false
+                            } else if dc.street_mode == .HierarchicalGridV1 && multi_conflict_blocks(dc.profile.multi_building_street_conflict, hgrid_road_type(dc, ccx, ccz)) {
+                                ok = false
+                            } else if !is_city_raw(mut dc, reg, ccx, ccz) || highway_any(get_highway_info(mut dc, reg, ccx, ccz)) {
+                                ok = false
+                            } else {
+                                let ri: RailChunkInfo = get_rail_info(mut dc, reg, ccx, ccz)
+                                if rail_is_surface(ri.kind) || rail_is_station(ri.kind) {
+                                    ok = false
+                                } else if ri.kind != .None && !rail_blk && (tl_level - ri.level - part_lv) < max_c {
+                                    ok = false
+                                } else if get_city_style_idx(mut dc, reg, ccx, ccz) == base_cs {
+                                    same_cs += 1i32
+                                }
+                            }
+                        }
+                        zz += 1i32
+                    }
+                    xx += 1i32
+                }
+                if ok && same_cs.to_f32() >= (dx * dz).to_f32() * ms.correct_style_factor {
+                    xx = 0i32
+                    while xx < dx {
+                        let zz: i32 = 0i32
+                        while zz < dz {
+                            cells[((x + xx) * asz + (z + zz)).to_u64()] = MultiCellEntry { multi_idx: mi, ox: xx.to_u8(), oz: zz.to_u8() }
+                            zz += 1i32
+                        }
+                        xx += 1i32
+                    }
+                    break
+                }
+                att += 1i32
+            }
+        }
+        pi += 1u64
+    }
+    MultiChunkGrid { area_size: asz, cells: move cells }
+}
+
+/// Returns the deterministic building `QualityRng` for chunk `(cx, cz)`.
+@budget(max_heap_allocs: 0)
+pub fn building_rng(seed: u64, cx: i32, cz: i32) -> QualityRng {
+    qrng_new(chunk_seed(seed, cx, cz, 132897987541u64, 341873128712u64))
+}
+
+/// Computes and caches `ChunkChars` for chunk `(cx, cz)`.
+pub fn get_chunk_chars(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> ChunkChars {
+    let key: u64 = pack_cc(cx, cz)
+    if dc.chars_cache.lookup(key) is .Some(cc) { return cc }
+    let outside: bool = is_outside_chunk(mut dc, reg, cx, cz)
+    let is_city: bool = is_city_raw(mut dc, reg, cx, cz)
+    let mp: MultiPos = multi_pos_single()
+    let mi: u32 = NONE_U32
+    let predef_b: Option<(u32, u32, i32, i32)> = find_predef_building(reg, dc.dim_id, cx, cz)
+    let predef_st: bool = is_predef_street(reg, dc.dim_id, cx, cz)
+    let prevent_ruins: bool = false
+    let predef_bldg_name: str = ""
+    if predef_b is .Some((pci, pbi, ox, oz)) {
+        let pb: view PredefBuilding = reg.predef_cities[pci.to_u64()].buildings.get_view(pbi.to_u64()) ?? return ChunkChars {
+            is_city: false, outside, could_have_building: false, direct_avoid: false, predef_street: false,
+            prevent_ruins: false, city_level: 0i32, multi_pos: mp, multi_idx: NONE_U32, building_idx: NONE_U32,
+            citystyle_idx: 0u32, raw_road: .None, planned_road: .None,
+        }
+        prevent_ruins = pb.prevent_ruins
+        if pb.multi {
+            if reg.multi_idx.lookup(norm_lc_id(pb.building)) is .Some(pmi) {
+                mi = pmi
+                mp = MultiPos { x: ox, z: oz, w: reg.multibuildings[pmi.to_u64()].dim_x, h: reg.multibuildings[pmi.to_u64()].dim_z }
+            }
+        } else {
+            predef_bldg_name = pb.building.clone()
+        }
+    } else if is_city {
+        let mc: MultiCellEntry = get_multi_cell(mut dc, reg, cx, cz)
+        if mc.multi_idx != NONE_U32 {
+            mi = mc.multi_idx
+            mp = MultiPos {
+                x: mc.ox.to_i32(), z: mc.oz.to_i32(),
+                w: reg.multibuildings[mi.to_u64()].dim_x, h: reg.multibuildings[mi.to_u64()].dim_z,
+            }
+        }
+    }
+    // Check deterministic structure-avoidance oracle across the whole multibuilding footprint.
+    let direct_avoid: bool = dc.avoid_oracle.contains(key)
+    if is_city && !dc.avoid_oracle.is_empty() {
+        let x0: i32 = cx - mp.x
+        let z0: i32 = cz - mp.z
+        let ax: i32 = x0
+        while ax < x0 + mp.w {
+            let az: i32 = z0
+            while az < z0 + mp.h {
+                if dc.avoid_oracle.contains(pack_cc(ax, az)) { is_city = false }
+                az += 1i32
+            }
+            ax += 1i32
+        }
+    }
+    let city_level: i32 = if multi_is_single(mp) {
+        get_city_level(mut dc, reg, cx, cz)
+    } else if dc.profile.multi_use_corner {
+        get_city_level(mut dc, reg, cx - mp.x, cz - mp.z)
+    } else {
+        let sum: i32 = 0i32
+        let ax: i32 = 0i32
+        while ax < mp.w {
+            let az: i32 = 0i32
+            while az < mp.h {
+                sum += get_city_level(mut dc, reg, cx - mp.x + ax, cz - mp.z + az)
+                az += 1i32
+            }
+            ax += 1i32
+        }
+        sum / max_i32(1i32, mp.w * mp.h)
+    }
+    let raw_road: PlannedRoadType = if dc.street_mode == .HierarchicalGridV1 { hgrid_road_type(dc, cx, cz) } else { .None }
+    let planned_road: PlannedRoadType = raw_road
+    if !is_city || multi_is_multi(mp) || predef_b.is_some() {
+        planned_road = .None
+    }
+    let rng: QualityRng = building_rng(dc.seed, cx, cz)
+    let bc_roll: f32 = qrng_next_f32(mut rng)
+    let cs_idx: u32 = get_city_style_idx(mut dc, reg, cx, cz)
+    let b_chance: f32 = if outside { dc.outside_profile.building_chance } else { dc.profile.building_chance }
+    if cs_idx != NONE_U32 {
+        if reg.citystyles[cs_idx.to_u64()].building_chance is .Some(ov) { b_chance = ov }
+    }
+    let hw: HighwayInfo = get_highway_info(mut dc, reg, cx, cz)
+    let ri: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz)
+    let could_b: bool = false
+    if is_city {
+        if predef_b.is_some() {
+            could_b = true
+        } else if predef_st {
+            could_b = false
+        } else if multi_is_multi(mp) {
+            could_b = true
+        } else if planned_road != .None {
+            could_b = false
+        } else if hw.x_level >= city_level || hw.z_level >= city_level {
+            could_b = false
+        } else if rail_is_surface(ri.kind) || ri.kind == .StationUnderground {
+            could_b = false
+        } else {
+            could_b = bc_roll < b_chance
+        }
+        if dc_uses_spheres(dc) && !outside && multi_is_single(mp) {
+            if sphere_rel_dist(mut dc, reg, cx, cz) > 0.7f32 {
+                could_b = false
+            }
+        }
+    }
+    let b_idx: u32 = NONE_U32
+    if multi_is_multi(mp) && mi != NONE_U32 {
+        let bn: str = multi_building_at(reg.multibuildings[mi.to_u64()], mp.x, mp.z)
+        b_idx = find_building_idx(reg, bn)
+    } else if !predef_bldg_name.is_empty() {
+        b_idx = find_building_idx(reg, predef_bldg_name)
+    } else if cs_idx != NONE_U32 && !reg.citystyles[cs_idx.to_u64()].buildings.is_empty() {
+        let bn: str = pick_weighted(reg.citystyles[cs_idx.to_u64()].buildings, qrng_next_f32(mut rng))
+        b_idx = find_building_idx(reg, bn)
+    }
+    if b_idx == NONE_U32 && !reg.buildings.is_empty() { b_idx = 0u32 }
+    let cc: ChunkChars = ChunkChars {
+        is_city, outside, could_have_building: could_b, direct_avoid,
+        predef_street: predef_st, prevent_ruins, city_level,
+        multi_pos: mp, multi_idx: mi, building_idx: b_idx, citystyle_idx: cs_idx,
+        raw_road, planned_road,
+    }
+    if dc.chars_cache.len() >= CACHE_CAP_MED { dc.chars_cache = Map.new<u64, ChunkChars>() }
+    dc.chars_cache.insert(key, cc)
+    cc
+}
+
+priv fn select_style_palettes(reg: AssetRegistry, style_name: str, mut rng: QualityRng) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let .Some(si) = reg.style_idx.lookup(norm_lc_id(style_name)) else { return out }
+    let st: view StyleAsset = reg.styles.get_view(si.to_u64()) ?? return out
+    let i: u64 = 0u64
+    while i < st.layers.len() {
+        let pn: str = pick_weighted(st.layers[i], qrng_next_f32(mut rng))
+        if !pn.is_empty() {
+            if reg.palette_idx.lookup(norm_lc_id(pn)) is .Some(pi) {
+                out.push(pi)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Computes and caches the deterministic `BuildingInfo` for chunk `(cx, cz)`.
+pub fn get_building_info(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> BuildingInfo {
+    let key: u64 = pack_cc(cx, cz)
+    if dc.bi_cache.get_view(key) is .Some(b) { return bi_clone(b) }
+    let cc: ChunkChars = get_chunk_chars(mut dc, reg, cx, cz)
+    let rng: QualityRng = building_rng(dc.seed, cx, cz)
+    let _ = qrng_next_f32(mut rng) // advance past building-chance roll
+    let is_city: bool = cc.is_city
+    let has_b: bool = cc.could_have_building && cc.building_idx != NONE_U32
+    // `prefers_lonely` check for single buildings (matches upstream).
+    if has_b && multi_is_single(cc.multi_pos) && cc.building_idx != NONE_U32 {
+        let pl: f32 = reg.buildings[cc.building_idx.to_u64()].prefers_lonely
+        if pl > 0.0f32 && qrng_next_f32(mut rng) < pl {
+            let n0: bool = get_chunk_chars(mut dc, reg, cx - 1i32, cz).could_have_building
+            let n1: bool = get_chunk_chars(mut dc, reg, cx + 1i32, cz).could_have_building
+            let n2: bool = get_chunk_chars(mut dc, reg, cx, cz - 1i32).could_have_building
+            let n3: bool = get_chunk_chars(mut dc, reg, cx, cz + 1i32).could_have_building
+            if n0 || n1 || n2 || n3 { has_b = false }
+        }
+    }
+    let planned_road: PlannedRoadType = if is_city && !has_b { cc.planned_road } else { .None }
+    let hier_open: bool = dc.street_mode == .HierarchicalGridV1 && is_city && !has_b && planned_road == .None && !cc.predef_street
+    let gl: i32 = if cc.outside { dc.outside_profile.groundlevel } else { dc.profile.groundlevel }
+    let sl_cfg: i32 = if cc.outside { dc.outside_profile.sealevel } else { dc.profile.sealevel }
+    let wl: i32 = if sl_cfg == -1i32 { dc.default_sea_level } else { sl_cfg }
+    let hw: HighwayInfo = get_highway_info(mut dc, reg, cx, cz)
+    let ri: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz)
+    let cs_idx: u32 = cc.citystyle_idx
+    let cs_ok: bool = cs_idx != NONE_U32 && cs_idx.to_u64() < reg.citystyles.len()
+
+    let street_type: StreetType = .Normal
+    let fountain_idx: u32 = NONE_U32
+    let park_idx: u32 = NONE_U32
+    let bridge_idx: u32 = NONE_U32
+    let large_bridge_idx: u32 = NONE_U32
+    let stair_idx: u32 = NONE_U32
+    let stair_priority: f32 = 0.0f32
+    let floors: i32 = 1i32
+    let cellars: i32 = 0i32
+    let door_kind: u8 = 4u8
+    let no_loot: bool = false
+    let ruin_height: f32 = -1.0f32
+    let palette_ids: Vec<u32> = Vec.new<u32>()
+
+    if multi_is_multi(cc.multi_pos) && !multi_is_top_left(cc.multi_pos) {
+        let tl: BuildingInfo = get_building_info(mut dc, reg, cx - cc.multi_pos.x, cz - cc.multi_pos.z)
+        street_type = tl.street_type
+        fountain_idx = tl.fountain_idx
+        park_idx = tl.park_idx
+        bridge_idx = tl.bridge_idx
+        large_bridge_idx = tl.large_bridge_idx
+        stair_idx = tl.stair_idx
+        stair_priority = tl.stair_priority
+        floors = tl.floors
+        cellars = tl.cellars
+        door_kind = tl.door_kind
+        no_loot = tl.no_loot
+        ruin_height = tl.ruin_height
+        let i: u64 = 0u64
+        while i < tl.palette_ids.len() {
+            palette_ids.push(tl.palette_ids[i])
+            i += 1u64
+        }
+    } else {
+        let p_park: f32 = if cc.outside { dc.outside_profile.park_chance } else { dc.profile.park_chance }
+        let p_open_park: f32 = if cc.outside { dc.outside_profile.open_lot_park_chance } else { dc.profile.open_lot_park_chance }
+        let p_fount: f32 = if cc.outside { dc.outside_profile.fountain_chance } else { dc.profile.fountain_chance }
+        if dc.street_mode == .Legacy {
+            if qrng_next_f32(mut rng) < p_park {
+                street_type = .Park
+            } else {
+                street_type = if qrng_next_int(mut rng, 2i32) == 0i32 { .Normal } else { .Full }
+            }
+            if cs_ok && qrng_next_f32(mut rng) < p_fount {
+                fountain_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].fountains, qrng_next_f32(mut rng)))
+            }
+            if cs_ok {
+                park_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].parks, qrng_next_f32(mut rng)))
+            }
+        } else if hier_open {
+            street_type = .Park
+            if cs_ok && qrng_next_f32(mut rng) < p_open_park {
+                park_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].parks, qrng_next_f32(mut rng)))
+            }
+        } else {
+            street_type = .Normal
+            if cs_ok && qrng_next_f32(mut rng) < p_fount && planned_road == .None {
+                fountain_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].fountains, qrng_next_f32(mut rng)))
+            }
+        }
+
+        let cf: f32 = get_city_factor(mut dc, reg, cx, cz)
+        let p_minf: i32 = if cc.outside { dc.outside_profile.building_minfloors } else { dc.profile.building_minfloors }
+        let p_maxf: i32 = if cc.outside { dc.outside_profile.building_maxfloors } else { dc.profile.building_maxfloors }
+        let p_minfc: i32 = if cc.outside { dc.outside_profile.building_minfloors_chance } else { dc.profile.building_minfloors_chance }
+        let p_maxfc: i32 = if cc.outside { dc.outside_profile.building_maxfloors_chance } else { dc.profile.building_maxfloors_chance }
+        let p_minc: i32 = if cc.outside { dc.outside_profile.building_mincellars } else { dc.profile.building_mincellars }
+        let p_maxc: i32 = if cc.outside { dc.outside_profile.building_maxcellars } else { dc.profile.building_maxcellars }
+        let min_f: i32 = p_minf
+        let max_f: i32 = p_maxf
+        let min_c: i32 = p_minc
+        let max_c: i32 = p_maxc
+        if cs_ok {
+            if reg.citystyles[cs_idx.to_u64()].min_floors is .Some(v) { min_f = max_i32(min_f, v) }
+            if reg.citystyles[cs_idx.to_u64()].max_floors is .Some(v) { max_f = min_i32(max_f, v) }
+            if reg.citystyles[cs_idx.to_u64()].min_cellars is .Some(v) { min_c = max_i32(min_c, v) }
+            if reg.citystyles[cs_idx.to_u64()].max_cellars is .Some(v) { max_c = min_i32(max_c, v) }
+        }
+        if cc.building_idx != NONE_U32 {
+            let ba: view BuildingAsset = reg.buildings.get_view(cc.building_idx.to_u64()) ?? return bi_empty(cx, cz)
+            if ba.override_floors {
+                if ba.min_floors >= 0i32 { min_f = ba.min_floors }
+                if ba.max_floors >= 0i32 { max_f = ba.max_floors }
+            } else {
+                if ba.min_floors >= 0i32 { min_f = max_i32(min_f, ba.min_floors) }
+                if ba.max_floors >= 0i32 { max_f = min_i32(max_f, ba.max_floors) }
+            }
+            if ba.min_cellars >= 0i32 { min_c = max_i32(min_c, ba.min_cellars) }
+            if ba.max_cellars >= 0i32 { max_c = min_i32(max_c, ba.max_cellars) }
+        }
+        if max_f < min_f { max_f = min_f }
+        if max_c < 0i32 { max_c = 0i32 }
+        let f_bound: i32 = max_i32(1i32, (p_minfc.to_f32() + (cf + 0.1f32) * (p_maxfc - p_minfc).to_f32()).to_i32())
+        let f: i32 = p_minf + qrng_next_int(mut rng, f_bound) + 1i32
+        f = clamp_i32(f, min_f, max_f)
+        if dc_uses_spheres(dc) && !cc.outside {
+            let rd: f32 = sphere_rel_dist(mut dc, reg, cx, cz)
+            if rd > 0.6f32 { f = max_i32(min_f, f - 2i32) }
+            else if rd > 0.5f32 { f = max_i32(min_f, f - 1i32) }
+            // Keep building roof inside the glass dome.
+            let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+            if sp.enabled {
+                let d2: f64 = sq_dist_2d(cx * 16i32 + 8i32, cz * 16i32 + 8i32, sp.pos_x, sp.pos_z)
+                let r2: f64 = (sp.radius - 4.0f32).to_f64() * (sp.radius - 4.0f32).to_f64()
+                if r2 > d2 {
+                    let dome_y: i32 = sp.pos_y + std.f64.sqrt(r2 - d2).to_i32() - 6i32
+                    while f > 0i32 && gl + (cc.city_level + f + 1i32) * FLOOR_HEIGHT > dome_y {
+                        f -= 1i32
+                    }
+                }
+            }
+        }
+        let max_y: i32 = dc.min_y + dc.height - 2i32 - FLOOR_HEIGHT
+        while f > 0i32 && gl + (cc.city_level + f) * FLOOR_HEIGHT >= max_y { f -= 1i32 }
+        floors = max_i32(0i32, f)
+
+        let fb: i32 = min_c + (if max_c <= 0i32 { 0i32 } else { qrng_next_int(mut rng, max_c + 1i32) })
+        let max_hw: i32 = max_i32(hw.x_level, hw.z_level)
+        let rail_blk: bool = dc.worldstyle_idx != NONE_U32 && reg.worldstyles[dc.worldstyle_idx.to_u64()].railway_block
+        let part_lv: i32 = if dc.worldstyle_idx != NONE_U32 { reg.worldstyles[dc.worldstyle_idx.to_u64()].rail_part_height6 } else { 1i32 }
+        let chk_hw: bool = max_hw >= 0i32
+        let chk_rw: bool = !rail_blk && ri.kind != .None
+        if chk_hw || chk_rw {
+            let mu: i32 = if chk_hw && chk_rw { max_i32(max_hw, ri.level) } else if chk_rw { ri.level } else { max_hw }
+            fb = max_i32(0i32, min_i32(cc.city_level - mu - part_lv, fb))
+        }
+        cellars = clamp_i32(fb, 0i32, max_c)
+
+        door_kind = qrng_next_int(mut rng, 7i32).to_u8()
+        if cs_ok {
+            bridge_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].bridges, qrng_next_f32(mut rng)))
+            if dc.street_mode == .HierarchicalGridV1 && !reg.citystyles[cs_idx.to_u64()].large_bridges.is_empty() {
+                let br: QualityRng = qrng_new(dc.seed ^ 0x4C41_5247_4542_5247u64 ^ chunk_seed(0u64, cx, cz, 341873128712u64, 132897987541u64))
+                large_bridge_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].large_bridges, qrng_next_f32(mut br)))
+            }
+            stair_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].stairs, qrng_next_f32(mut rng)))
+        }
+        stair_priority = qrng_next_f32(mut rng)
+
+        let style_name: str = if is_city && cs_ok && !reg.citystyles[cs_idx.to_u64()].style.is_empty() {
+            reg.citystyles[cs_idx.to_u64()].style.clone()
+        } else if dc.worldstyle_idx != NONE_U32 {
+            reg.worldstyles[dc.worldstyle_idx.to_u64()].outside_style.clone()
+        } else {
+            "standard"
+        }
+        palette_ids = select_style_palettes(reg, style_name, mut rng)
+
+        let p_noloot: f32 = if cc.outside { dc.outside_profile.building_without_loot_chance } else { dc.profile.building_without_loot_chance }
+        no_loot = multi_is_single(cc.multi_pos) && qrng_next_f32(mut rng) < p_noloot
+        let rr: f32 = qrng_next_f32(mut rng)
+        let p_rc: f32 = if cc.outside { dc.outside_profile.ruin_chance } else { dc.profile.ruin_chance }
+        let p_rmin: f32 = if cc.outside { dc.outside_profile.ruin_minlevel_percent } else { dc.profile.ruin_minlevel_percent }
+        let p_rmax: f32 = if cc.outside { dc.outside_profile.ruin_maxlevel_percent } else { dc.profile.ruin_maxlevel_percent }
+        if has_b && !cc.prevent_ruins && qrng_next_f32(mut rng) < p_rc {
+            ruin_height = p_rmin + (p_rmax - p_rmin) * rr
+        }
+    }
+
+    // Select floor parts and doorway connections.
+    let total_f: i32 = cellars + floors + 1i32
+    let floor_parts: Vec<u32> = Vec.with_capacity<u32>(total_f.to_u64())
+    let floor_parts2: Vec<u32> = Vec.with_capacity<u32>(total_f.to_u64())
+    let conn_x: Vec<u8> = Vec.with_capacity<u8>(total_f.to_u64())
+    let conn_z: Vec<u8> = Vec.with_capacity<u8>(total_f.to_u64())
+    let west_city: bool = get_chunk_chars(mut dc, reg, cx - 1i32, cz).is_city
+    let north_city: bool = get_chunk_chars(mut dc, reg, cx, cz - 1i32).is_city
+    let door_ch: f32 = if cc.outside { dc.outside_profile.building_doorwaychance } else { dc.profile.building_doorwaychance }
+    let in_sp: bool = dc_uses_spheres(dc) && !cc.outside
+    let bm_id: str = biome_kind_id(dc_biome(dc, cx, cz))
+    let b_short: str = if cc.building_idx != NONE_U32 { reg.buildings[cc.building_idx.to_u64()].short_name.clone() } else { "" }
+    let below_name: str = "<none>"
+    let fi: i32 = 0i32
+    while fi < total_f {
+        let fl: i32 = fi - cellars
+        let p1: u32 = NONE_U32
+        let p2: u32 = NONE_U32
+        if cc.building_idx != NONE_U32 {
+            let ctx1: ConditionCtx = ConditionCtx {
+                level: cc.city_level + fl, floor: fl, floors_below: cellars, floors_above: floors,
+                part: below_name.clone(), below_part: below_name.clone(), building: b_short.clone(),
+                biome: bm_id.clone(), cx, cz, is_building: has_b, is_sphere: in_sp,
+            }
+            let pn1: str = building_pick_part(reg.buildings[cc.building_idx.to_u64()].parts, ctx1, mut rng)
+            p1 = find_part_idx(reg, pn1)
+            if p1 == NONE_U32 && !reg.buildings[cc.building_idx.to_u64()].parts.is_empty() {
+                p1 = find_part_idx(reg, reg.buildings[cc.building_idx.to_u64()].parts[0u64].part)
+            }
+            let cur_name: str = if p1 != NONE_U32 { reg.parts[p1.to_u64()].short_name.clone() } else { "<none>" }
+            if !reg.buildings[cc.building_idx.to_u64()].parts2.is_empty() {
+                let ctx2: ConditionCtx = ConditionCtx {
+                    level: cc.city_level + fl, floor: fl, floors_below: cellars, floors_above: floors,
+                    part: cur_name.clone(), below_part: below_name.clone(), building: b_short.clone(),
+                    biome: bm_id.clone(), cx, cz, is_building: has_b, is_sphere: in_sp,
+                }
+                let pn2: str = building_pick_part(reg.buildings[cc.building_idx.to_u64()].parts2, ctx2, mut rng)
+                p2 = find_part_idx(reg, pn2)
+            }
+            below_name = move cur_name
+        }
+        floor_parts.push(p1)
+        floor_parts2.push(p2)
+        conn_x.push(if west_city && qrng_next_f32(mut rng) < door_ch { 1u8 } else { 0u8 })
+        conn_z.push(if north_city && qrng_next_f32(mut rng) < door_ch { 1u8 } else { 0u8 })
+        fi += 1i32
+    }
+
+    let corr_ch: f32 = if cc.outside { dc.outside_profile.corridor_chance } else { dc.profile.corridor_chance }
+    let x_corr: bool = if has_b && cellars > 0i32 { false } else { qrng_next_f32(mut rng) < corr_ch }
+    let z_corr: bool = if has_b && cellars > 0i32 { false } else { qrng_next_f32(mut rng) < corr_ch }
+    let br_ch: f32 = if cc.outside { dc.outside_profile.bridge_chance } else { dc.profile.bridge_chance }
+    let x_br: bool = if is_city { false } else { qrng_next_f32(mut rng) < br_ch }
+    let z_br: bool = if is_city { false } else { qrng_next_f32(mut rng) < br_ch }
+    let rd_idx: u32 = NONE_U32
+    if cs_ok && qrng_next_f32(mut rng) < dc.profile.railway_dungeon_chance {
+        if !has_b || railway_level(dc.profile) < cc.city_level - cellars {
+            rd_idx = find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].rail_dungeons, qrng_next_f32(mut rng)))
+        }
+    }
+    let front_ch: f32 = if cc.outside { dc.outside_profile.building_frontchance } else { dc.profile.building_frontchance }
+    let front_idx: u32 = if cs_ok && qrng_next_f32(mut rng) < front_ch {
+        find_part_idx(reg, pick_weighted(reg.citystyles[cs_idx.to_u64()].fronts, qrng_next_f32(mut rng)))
+    } else {
+        NONE_U32
+    }
+
+    let info: BuildingInfo = BuildingInfo {
+        cx, cz, is_city, outside: cc.outside, has_building: has_b, direct_avoid: cc.direct_avoid,
+        predef_street: cc.predef_street, hier_open, city_level: cc.city_level,
+        ground_level: gl, water_level: wl, planned_road,
+        multi_pos: cc.multi_pos, multi_idx: cc.multi_idx, building_idx: cc.building_idx, citystyle_idx: cs_idx,
+        highway: hw, rail: ri, street_type,
+        fountain_idx, park_idx, bridge_idx, large_bridge_idx, stair_idx, stair_priority, front_idx, rail_dungeon_idx: rd_idx,
+        floors, cellars, door_kind, no_loot, ruin_height,
+        x_corridor: x_corr, z_corridor: z_corr, x_bridge: x_br, z_bridge: z_br,
+        palette_ids: move palette_ids, floor_parts: move floor_parts, floor_parts2: move floor_parts2,
+        conn_x: move conn_x, conn_z: move conn_z,
+    }
+    if dc.bi_cache.len() >= CACHE_CAP_SMALL { dc.bi_cache = Map.new<u64, BuildingInfo>() }
+    dc.bi_cache.insert(key, bi_clone(info))
+    info
+}
+
+priv fn bi_empty(cx: i32, cz: i32) -> BuildingInfo {
+    BuildingInfo {
+        cx, cz, is_city: false, outside: false, has_building: false, direct_avoid: false,
+        predef_street: false, hier_open: false, city_level: 0i32, ground_level: 71i32, water_level: 63i32,
+        planned_road: .None, multi_pos: multi_pos_single(), multi_idx: NONE_U32, building_idx: NONE_U32,
+        citystyle_idx: NONE_U32, highway: highway_none(), rail: rail_none(), street_type: .Normal,
+        fountain_idx: NONE_U32, park_idx: NONE_U32, bridge_idx: NONE_U32, large_bridge_idx: NONE_U32,
+        stair_idx: NONE_U32, stair_priority: 0.0f32, front_idx: NONE_U32, rail_dungeon_idx: NONE_U32,
+        floors: 0i32, cellars: 0i32, door_kind: 4u8, no_loot: false, ruin_height: -1.0f32,
+        x_corridor: false, z_corridor: false, x_bridge: false, z_bridge: false,
+        palette_ids: Vec.new<u32>(), floor_parts: Vec.new<u32>(), floor_parts2: Vec.new<u32>(),
+        conn_x: Vec.new<u8>(), conn_z: Vec.new<u8>(),
+    }
+}
+
+/// Compiles `info`'s chunk palette (including its building's local palette if any).
+pub fn compile_info_palette(reg: AssetRegistry, st: StateTable, info: BuildingInfo) -> CompiledPalette {
+    let cp: CompiledPalette = cp_new()
+    cp_add_palettes(mut cp, reg, st, info.palette_ids.view_of())
+    if info.has_building && info.building_idx != NONE_U32 {
+        let lp: u32 = reg.buildings[info.building_idx.to_u64()].local_palette_idx
+        if lp != NONE_U32 {
+            let one: [u32; 1] = [lp]
+            cp_add_palettes(mut cp, reg, st, one)
+        }
+    }
+    cp
+}
+
+// --- Corridors, Bridges, Streets, Slopes, Stairs, Terrain MinMax ---
+
+@budget(max_heap_allocs: 0)
+priv fn can_corridor_pass(b: BuildingInfo) -> bool {
+    if !b.is_city { return false }
+    !b.has_building || b.cellars == 0i32
+}
+
+/// Returns `true` when chunk `(cx, cz)` has a continuous east-west underground corridor between two cellars.
+pub fn has_x_corridor(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> bool {
+    if !info.x_corridor || !can_corridor_pass(info) { return false }
+    let x: i32 = info.cx - 1i32
+    let steps: i32 = 0i32
+    while steps < 24i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, x, info.cz)
+        if b.has_building && b.cellars > 0i32 { break }
+        if !can_corridor_pass(b) || !b.x_corridor { return false }
+        x -= 1i32
+        steps += 1i32
+    }
+    if steps >= 24i32 { return false }
+    x = info.cx + 1i32
+    steps = 0i32
+    while steps < 24i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, x, info.cz)
+        if b.has_building && b.cellars > 0i32 { return true }
+        if !can_corridor_pass(b) || !b.x_corridor { return false }
+        x += 1i32
+        steps += 1i32
+    }
+    false
+}
+
+/// Returns `true` when chunk `(cx, cz)` has a continuous north-south underground corridor between two cellars.
+pub fn has_z_corridor(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> bool {
+    if !info.z_corridor || !can_corridor_pass(info) { return false }
+    let z: i32 = info.cz - 1i32
+    let steps: i32 = 0i32
+    while steps < 24i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, info.cx, z)
+        if b.has_building && b.cellars > 0i32 { break }
+        if !can_corridor_pass(b) || !b.z_corridor { return false }
+        z -= 1i32
+        steps += 1i32
+    }
+    if steps >= 24i32 { return false }
+    z = info.cz + 1i32
+    steps = 0i32
+    while steps < 24i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, info.cx, z)
+        if b.has_building && b.cellars > 0i32 { return true }
+        if !can_corridor_pass(b) || !b.z_corridor { return false }
+        z += 1i32
+        steps += 1i32
+    }
+    false
+}
+
+priv const BRIDGE_SPAN_SALT: u64 = 0x31D6_A7F0_4C82_BE59u64
+
+priv fn planned_bridge_part(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo, orient: Orient) -> u32 {
+    if info.is_city { return NONE_U32 }
+    let is_x: bool = orient == .X
+    if is_x && !hgrid_is_horiz_primary(dc, info.cz) { return NONE_U32 }
+    if !is_x && !hgrid_is_vert_primary(dc, info.cx) { return NONE_U32 }
+    let max_len: i32 = clamp_i32(dc.profile.planned_primary_bridge_max_length, 1i32, 32i32)
+    let lo: i32 = if is_x { info.cx } else { info.cz }
+    let found_lo: bool = false
+    let d: i32 = 1i32
+    while d <= max_len + 1i32 {
+        let nx: i32 = if is_x { info.cx - d } else { info.cx }
+        let nz: i32 = if is_x { info.cz } else { info.cz - d }
+        if is_city_raw(mut dc, reg, nx, nz) { lo = if is_x { nx } else { nz }; found_lo = true; break }
+        if d > max_len { return NONE_U32 }
+        d += 1i32
+    }
+    if !found_lo { return NONE_U32 }
+    let hi: i32 = if is_x { info.cx } else { info.cz }
+    let found_hi: bool = false
+    d = 1i32
+    while d <= max_len + 1i32 {
+        let nx: i32 = if is_x { info.cx + d } else { info.cx }
+        let nz: i32 = if is_x { info.cz } else { info.cz + d }
+        if is_city_raw(mut dc, reg, nx, nz) { hi = if is_x { nx } else { nz }; found_hi = true; break }
+        if d > max_len { return NONE_U32 }
+        d += 1i32
+    }
+    if !found_hi || hi - lo - 1i32 > max_len { return NONE_U32 }
+    let min_b: BuildingInfo = get_building_info(mut dc, reg, if is_x { lo } else { info.cx }, if is_x { info.cz } else { lo })
+    let max_b: BuildingInfo = get_building_info(mut dc, reg, if is_x { hi } else { info.cx }, if is_x { info.cz } else { hi })
+    if min_b.planned_road != .Primary || max_b.planned_road != .Primary || min_b.city_level != 0i32 || max_b.city_level != 0i32 {
+        return NONE_U32
+    }
+    let h: u64 = coord_hash(dc.seed, dc.dim_salt, BRIDGE_SPAN_SALT, if is_x { 1u64 } else { 2u64 }, lo, hi, if is_x { info.cz } else { info.cx })
+    if unit_f64(h) >= dc.profile.planned_primary_bridge_chance.to_f64() { return NONE_U32 }
+    if min_b.large_bridge_idx != NONE_U32 { min_b.large_bridge_idx } else { min_b.bridge_idx }
+}
+
+/// Returns the bridge `BuildingPart` index along `orient` at `info`, or `NONE_U32`.
+pub fn get_bridge_part(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo, orient: Orient) -> u32 {
+    if info.is_city { return NONE_U32 }
+    if dc.street_mode == .HierarchicalGridV1 {
+        let px: u32 = planned_bridge_part(mut dc, reg, info, .X)
+        if orient == .X { return px }
+        if px != NONE_U32 { return NONE_U32 }
+        return planned_bridge_part(mut dc, reg, info, .Z)
+    }
+    let is_x: bool = orient == .X
+    if is_x && !info.x_bridge { return NONE_U32 }
+    if !is_x && (!info.z_bridge || get_bridge_part(mut dc, reg, info, .X) != NONE_U32) { return NONE_U32 }
+    if !biome_is_water(dc_biome(dc, info.cx, info.cz)) { return NONE_U32 }
+    let bt: u32 = info.bridge_idx
+    let d: i32 = 1i32
+    while d <= 16i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, if is_x { info.cx - d } else { info.cx }, if is_x { info.cz } else { info.cz - d })
+        if b.is_city {
+            if b.has_building || b.city_level > 0i32 { return NONE_U32 }
+            break
+        }
+        if (is_x && !b.x_bridge) || (!is_x && !b.z_bridge) || !biome_is_water(dc_biome(dc, b.cx, b.cz)) { return NONE_U32 }
+        bt = b.bridge_idx
+        d += 1i32
+    }
+    if d > 16i32 { return NONE_U32 }
+    d = 1i32
+    while d <= 16i32 {
+        let b: BuildingInfo = get_building_info(mut dc, reg, if is_x { info.cx + d } else { info.cx }, if is_x { info.cz } else { info.cz + d })
+        if b.is_city {
+            if b.has_building || b.city_level > 0i32 { return NONE_U32 }
+            return bt
+        }
+        if (is_x && !b.x_bridge) || (!is_x && !b.z_bridge) || !biome_is_water(dc_biome(dc, b.cx, b.cz)) { return NONE_U32 }
+        d += 1i32
+    }
+    NONE_U32
+}
+
+/// Returns `true` when `info` is an elevated park section.
+pub fn is_elevated_park(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> bool {
+    if !info.is_city || info.has_building || info.street_type != .Park { return false }
+    if info.rail.kind == .StationUnderground || rail_is_surface(info.rail.kind) { return false }
+    if info.hier_open { return false }
+    let cnt: i32 = 0i32
+    let dirs: [Dir4; 4] = [.XMin, .XMax, .ZMin, .ZMax]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (dx, dz) = dir4_step(dirs[i])
+        let nb: BuildingInfo = get_building_info(mut dc, reg, info.cx + dx, info.cz + dz)
+        if nb.is_city && !nb.has_building && nb.city_level == info.city_level { cnt += 1i32 }
+        i += 1u64
+    }
+    cnt >= dc.profile.park_street_threshold
+}
+
+/// Returns `true` when a road from a neighbor can extend into `info`.
+pub fn does_road_extend(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> bool {
+    if !info.is_city || info.has_building { return false }
+    if dc.street_mode == .HierarchicalGridV1 {
+        return info.planned_road != .None || info.predef_street
+    }
+    !is_elevated_park(mut dc, reg, info)
+}
+
+/// Returns the upward `Dir4` of a full-chunk street slope in `HGRIDV1`, or `.None`.
+pub fn get_street_slope_dir(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> Option<Dir4> {
+    if dc.street_mode != .HierarchicalGridV1 || !does_road_extend(mut dc, reg, info) { return .None }
+    let dirs: [Dir4; 4] = [.XMin, .XMax, .ZMin, .ZMax]
+    let found: Option<Dir4> = .None
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (dx, dz) = dir4_step(dirs[i])
+        let nb: BuildingInfo = get_building_info(mut dc, reg, info.cx + dx, info.cz + dz)
+        if does_road_extend(mut dc, reg, nb) && nb.planned_road == info.planned_road && nb.city_level == info.city_level + 1i32 {
+            if found.is_some() { return .None }
+            found = .Some(dirs[i])
+        }
+        i += 1u64
+    }
+    let .Some(sd) = found else { return .None }
+    let (ox, oz) = dir4_step(dir4_opposite(sd))
+    let app: BuildingInfo = get_building_info(mut dc, reg, info.cx + ox, info.cz + oz)
+    if !does_road_extend(mut dc, reg, app) || app.planned_road != info.planned_road || app.city_level != info.city_level {
+        return .None
+    }
+    .Some(sd)
+}
+
+/// Returns `true` when two adjacent chunks connect as a road.
+pub fn has_road_connection(mut dc: DimContext, reg: AssetRegistry, a: BuildingInfo, b: BuildingInfo) -> bool {
+    if !does_road_extend(mut dc, reg, a) || !does_road_extend(mut dc, reg, b) { return false }
+    if a.city_level == b.city_level { return true }
+    if get_street_slope_dir(mut dc, reg, a) is .Some(d) {
+        let (dx, dz) = dir4_step(d)
+        if a.cx + dx == b.cx && a.cz + dz == b.cz { return true }
+    }
+    if get_street_slope_dir(mut dc, reg, b) is .Some(d) {
+        let (dx, dz) = dir4_step(d)
+        if b.cx + dx == a.cx && b.cz + dz == a.cz { return true }
+    }
+    false
+}
+
+/// Returns the direction of a street-level staircase climbing to a `city_level + 1` neighbor street, or `.None`.
+pub fn get_actual_stair_dir(mut dc: DimContext, reg: AssetRegistry, info: BuildingInfo) -> Option<Dir4> {
+    if !info.is_city || info.has_building || info.stair_idx == NONE_U32 { return .None }
+    if info.street_type == .Park { return .None }
+    let dirs: [Dir4; 4] = [.XMin, .XMax, .ZMin, .ZMax]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (dx, dz) = dir4_step(dirs[i])
+        let nb: BuildingInfo = get_building_info(mut dc, reg, info.cx + dx, info.cz + dz)
+        if nb.is_city && !nb.has_building && nb.city_level == info.city_level + 1i32 {
+            return .Some(dirs[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when street chunk `info` should display a front porch/awning from adjacent building `adj`.
+pub fn has_front_part_from(reg: AssetRegistry, info: BuildingInfo, adj: BuildingInfo) -> bool {
+    if !adj.has_building || adj.front_idx == NONE_U32 || info.street_type != .Normal { return false }
+    if info.city_level >= adj.city_level + adj.floors { return false }
+    if info.rail.kind == .StationUnderground || info.rail.kind == .DownOneFromSurface { return false }
+    if bi_max_highway(info) >= 0i32 { return false }
+    let local: i32 = info.city_level - adj.city_level
+    if local < 0i32 { return false }
+    let fp: u32 = bi_floor_part(adj, local)
+    if fp != NONE_U32 && reg.parts[fp.to_u64()].meta_dontconnect { return false }
+    if adj.cx == info.cx - 1i32 { return bi_conn_x(info, local + info.cellars) }
+    if adj.cx == info.cx + 1i32 { return bi_conn_x(adj, local + adj.cellars) }
+    if adj.cz == info.cz - 1i32 { return bi_conn_z(info, local + info.cellars) }
+    if adj.cz == info.cz + 1i32 { return bi_conn_z(adj, local + adj.cellars) }
+    false
+}
+
+/// Terrain-smoothing `(min_y, max_y)` constraint at a chunk corner (`10000` = unconstrained).
+@derive(Copy, Eq)
+pub struct MinMax {
+    /// Desired minimum terrain Y.
+    pub mn: i32
+    /// Desired maximum terrain Y.
+    pub mx: i32
+}
+
+priv fn desired_l0(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> MinMax {
+    let b: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+    if b.is_city {
+        let g: i32 = bi_city_ground(b)
+        return MinMax { mn: g - 3i32, mx: g + 1i32 }
+    }
+    MinMax { mn: 10000i32, mx: 10000i32 }
+}
+
+/// Computes the 2-ring terrain-transition `(min, max)` constraint for corner `(cx, cz)`.
+pub fn desired_height_l2(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> MinMax {
+    // Check 2x2 chunks sharing corner (cx*16, cz*16).
+    let best_mn: i32 = 10000i32
+    let best_mx: i32 = 10000i32
+    let dx: i32 = -1i32
+    while dx <= 0i32 {
+        let dz: i32 = -1i32
+        while dz <= 0i32 {
+            let m: MinMax = desired_l0(mut dc, reg, cx + dx, cz + dz)
+            if m.mn < best_mn { best_mn = m.mn }
+            if m.mx < best_mx { best_mx = m.mx }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    if best_mx < 10000i32 {
+        return MinMax { mn: best_mn, mx: best_mx }
+    }
+    // Ring 2 (one chunk further out): relax smoothly by +-14 blocks.
+    dx = -2i32
+    while dx <= 1i32 {
+        let dz: i32 = -2i32
+        while dz <= 1i32 {
+            let m: MinMax = desired_l0(mut dc, reg, cx + dx, cz + dz)
+            if m.mx < 10000i32 {
+                let rmn: i32 = m.mn - 14i32
+                let rmx: i32 = m.mx + 14i32
+                if rmn < best_mn { best_mn = rmn }
+                if rmx < best_mx { best_mx = rmx }
+            }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    MinMax { mn: best_mn, mx: best_mx }
+}

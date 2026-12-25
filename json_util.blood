@@ -1,0 +1,618 @@
+namespace lostcities
+
+// Flat-arena recursive-descent JSON parser, serializer helpers, and minimal
+// uncompressed named-root binary NBT encoder for `PaletteEntry.tag` and spawners.
+
+/// JSON node tag inside a `JsonDoc`.
+pub const J_NULL: u8 = 0u8
+/// JSON boolean node tag.
+pub const J_BOOL: u8 = 1u8
+/// JSON number node tag (stores both `num: f64` and `inum: i64` + `is_int`).
+pub const J_NUM: u8 = 2u8
+/// JSON string node tag.
+pub const J_STR: u8 = 3u8
+/// JSON array node tag.
+pub const J_ARR: u8 = 4u8
+/// JSON object node tag.
+pub const J_OBJ: u8 = 5u8
+
+/// One node in a flat-arena `JsonDoc`.
+pub struct JsonNode {
+    /// Node kind (`J_*`).
+    pub kind: u8
+    /// Boolean payload (or `is_int` for `J_NUM`).
+    pub flag: bool
+    /// Floating-point payload for `J_NUM`.
+    pub num: f64
+    /// Integer payload for `J_NUM` when `flag == true`.
+    pub inum: i64
+    /// String payload for `J_STR`.
+    pub text: str
+    /// Start index in `JsonDoc.children` (for `J_ARR`) or `JsonDoc.pairs` (for `J_OBJ`).
+    pub start: u32
+    /// Element/pair count.
+    pub count: u32
+}
+
+/// Key-value entry inside a `J_OBJ` node.
+pub struct JsonPair {
+    /// Property key.
+    pub key: str
+    /// Index of value node in `JsonDoc.nodes`.
+    pub val: u32
+}
+
+/// Parsed JSON document stored in flat `Vec` arenas (no recursive heap cells).
+pub struct JsonDoc {
+    /// All parsed nodes; root is `root`.
+    pub nodes: Vec<JsonNode>
+    /// Child node indices for `J_ARR` nodes.
+    pub children: Vec<u32>
+    /// Key-value pairs for `J_OBJ` nodes.
+    pub pairs: Vec<JsonPair>
+    /// Root node index (`NONE_U32` if empty/invalid).
+    pub root: u32
+    /// Parse error description (empty on success).
+    pub err: str
+}
+
+priv const JSON_MAX_DEPTH: u32 = 64u32
+
+priv fn j_skip_ws(src: str, mut pos: u64) {
+    let n: u64 = src.len()
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn j_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10i32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn j_push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn j_parse_str(src: str, mut pos: u64, mut err: str) -> Option<str> {
+    let n: u64 = src.len()
+    if pos >= n || src.byte(pos) != '"' {
+        err = "expected '\"' at $pos"
+        return .None
+    }
+    pos += 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            pos += 1u64
+            let s: str = b.to_str() ?? ""
+            return .Some(move s)
+        }
+        if c == '\\' {
+            pos += 1u64
+            if pos >= n {
+                err = "unterminated escape"
+                return .None
+            }
+            let e: u8 = src.byte(pos)
+            pos += 1u64
+            if e == '"' { b.push_byte('"') }
+            else if e == '\\' { b.push_byte('\\') }
+            else if e == '/' { b.push_byte('/') }
+            else if e == 'b' { b.push_byte(8u8) }
+            else if e == 'f' { b.push_byte(12u8) }
+            else if e == 'n' { b.push_byte('\n') }
+            else if e == 'r' { b.push_byte('\r') }
+            else if e == 't' { b.push_byte('\t') }
+            else if e == 'u' {
+                if pos + 4u64 > n {
+                    err = "short unicode escape"
+                    return .None
+                }
+                let h0: i32 = j_hex_val(src.byte(pos))
+                let h1: i32 = j_hex_val(src.byte(pos + 1u64))
+                let h2: i32 = j_hex_val(src.byte(pos + 2u64))
+                let h3: i32 = j_hex_val(src.byte(pos + 3u64))
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
+                    err = "bad unicode escape"
+                    return .None
+                }
+                pos += 4u64
+                let cp: u32 = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 && pos + 6u64 <= n && src.byte(pos) == '\\' && src.byte(pos + 1u64) == 'u' {
+                    let l0: i32 = j_hex_val(src.byte(pos + 2u64))
+                    let l1: i32 = j_hex_val(src.byte(pos + 3u64))
+                    let l2: i32 = j_hex_val(src.byte(pos + 4u64))
+                    let l3: i32 = j_hex_val(src.byte(pos + 5u64))
+                    if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                        let lo: u32 = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            pos += 6u64
+                            let full: u32 = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                            j_push_utf8(mut b, full)
+                            continue
+                        }
+                    }
+                }
+                if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                    j_push_utf8(mut b, 0xFFFDu32)
+                } else {
+                    j_push_utf8(mut b, cp)
+                }
+            } else {
+                err = "invalid escape at $pos"
+                return .None
+            }
+        } else {
+            b.push_byte(c)
+            pos += 1u64
+        }
+    }
+    err = "unterminated string"
+    .None
+}
+
+priv fn j_parse_num(src: str, mut pos: u64, mut doc: JsonDoc) -> u32 {
+    let n: u64 = src.len()
+    let start: u64 = pos
+    let is_float: bool = false
+    if pos < n && src.byte(pos) == '-' { pos += 1u64 }
+    let digits: u64 = 0u64
+    while pos < n && src.byte(pos) >= '0' && src.byte(pos) <= '9' {
+        pos += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        doc.err = "bad number at $start"
+        return NONE_U32
+    }
+    if pos < n && src.byte(pos) == '.' {
+        is_float = true
+        pos += 1u64
+        while pos < n && src.byte(pos) >= '0' && src.byte(pos) <= '9' {
+            pos += 1u64
+        }
+    }
+    if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
+        is_float = true
+        pos += 1u64
+        if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1u64 }
+        while pos < n && src.byte(pos) >= '0' && src.byte(pos) <= '9' {
+            pos += 1u64
+        }
+    }
+    let tok: str = src[start..pos].clone()
+    let idx: u32 = doc.nodes.len().to_u32()
+    if !is_float {
+        let iv_opt: Option<i64> = try { .Some(std.num.parse_i64(tok)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if iv_opt is .Some(iv) {
+            doc.nodes.push(JsonNode { kind: J_NUM, flag: true, num: iv.to_f64(), inum: iv, text: "", start: 0u32, count: 0u32 })
+            return idx
+        }
+    }
+    let fv_opt: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+    let .Some(fv) = fv_opt else {
+        doc.err = "invalid float '$tok'"
+        return NONE_U32
+    }
+    doc.nodes.push(JsonNode { kind: J_NUM, flag: false, num: fv, inum: fv.to_i64(), text: "", start: 0u32, count: 0u32 })
+    idx
+}
+
+priv fn j_parse_val(src: str, mut pos: u64, mut doc: JsonDoc, depth: u32) -> u32 {
+    if depth > JSON_MAX_DEPTH {
+        doc.err = "json nesting too deep"
+        return NONE_U32
+    }
+    j_skip_ws(src, mut pos)
+    let n: u64 = src.len()
+    if pos >= n {
+        doc.err = "unexpected EOF"
+        return NONE_U32
+    }
+    let c: u8 = src.byte(pos)
+    if c == '"' {
+        let e: str = ""
+        let .Some(s) = j_parse_str(src, mut pos, mut e) else {
+            doc.err = move e
+            return NONE_U32
+        }
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_STR, flag: false, num: 0.0f64, inum: 0i64, text: move s, start: 0u32, count: 0u32 })
+        return idx
+    }
+    if c == '{' {
+        pos += 1u64
+        j_skip_ws(src, mut pos)
+        let local: Vec<JsonPair> = Vec.new<JsonPair>()
+        if pos < n && src.byte(pos) == '}' {
+            pos += 1u64
+        } else {
+            while pos < n {
+                j_skip_ws(src, mut pos)
+                let e: str = ""
+                let .Some(k) = j_parse_str(src, mut pos, mut e) else {
+                    doc.err = move e
+                    return NONE_U32
+                }
+                j_skip_ws(src, mut pos)
+                if pos >= n || src.byte(pos) != ':' {
+                    doc.err = "expected ':' at $pos"
+                    return NONE_U32
+                }
+                pos += 1u64
+                let v: u32 = j_parse_val(src, mut pos, mut doc, depth + 1u32)
+                if v == NONE_U32 { return NONE_U32 }
+                local.push(JsonPair { key: move k, val: v })
+                j_skip_ws(src, mut pos)
+                if pos < n && src.byte(pos) == ',' {
+                    pos += 1u64
+                    continue
+                }
+                if pos < n && src.byte(pos) == '}' {
+                    pos += 1u64
+                    break
+                }
+                doc.err = "expected ',' or '}' at $pos"
+                return NONE_U32
+            }
+        }
+        let st: u32 = doc.pairs.len().to_u32()
+        let cnt: u32 = local.len().to_u32()
+        let i: u64 = 0u64
+        while i < local.len() {
+            doc.pairs.push(JsonPair { key: local[i].key.clone(), val: local[i].val })
+            i += 1u64
+        }
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_OBJ, flag: false, num: 0.0f64, inum: 0i64, text: "", start: st, count: cnt })
+        return idx
+    }
+    if c == '[' {
+        pos += 1u64
+        j_skip_ws(src, mut pos)
+        let local: Vec<u32> = Vec.new<u32>()
+        if pos < n && src.byte(pos) == ']' {
+            pos += 1u64
+        } else {
+            while pos < n {
+                let v: u32 = j_parse_val(src, mut pos, mut doc, depth + 1u32)
+                if v == NONE_U32 { return NONE_U32 }
+                local.push(v)
+                j_skip_ws(src, mut pos)
+                if pos < n && src.byte(pos) == ',' {
+                    pos += 1u64
+                    continue
+                }
+                if pos < n && src.byte(pos) == ']' {
+                    pos += 1u64
+                    break
+                }
+                doc.err = "expected ',' or ']' at $pos"
+                return NONE_U32
+            }
+        }
+        let st: u32 = doc.children.len().to_u32()
+        let cnt: u32 = local.len().to_u32()
+        let i: u64 = 0u64
+        while i < local.len() {
+            doc.children.push(local[i])
+            i += 1u64
+        }
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_ARR, flag: false, num: 0.0f64, inum: 0i64, text: "", start: st, count: cnt })
+        return idx
+    }
+    if c == 't' && pos + 4u64 <= n && src[pos..pos + 4u64] == "true" {
+        pos += 4u64
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_BOOL, flag: true, num: 0.0f64, inum: 0i64, text: "", start: 0u32, count: 0u32 })
+        return idx
+    }
+    if c == 'f' && pos + 5u64 <= n && src[pos..pos + 5u64] == "false" {
+        pos += 5u64
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_BOOL, flag: false, num: 0.0f64, inum: 0i64, text: "", start: 0u32, count: 0u32 })
+        return idx
+    }
+    if c == 'n' && pos + 4u64 <= n && src[pos..pos + 4u64] == "null" {
+        pos += 4u64
+        let idx: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(JsonNode { kind: J_NULL, flag: false, num: 0.0f64, inum: 0i64, text: "", start: 0u32, count: 0u32 })
+        return idx
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return j_parse_num(src, mut pos, mut doc)
+    }
+    doc.err = "unexpected byte $c at $pos"
+    NONE_U32
+}
+
+/// Parses a UTF-8 JSON string into a `JsonDoc` (check `doc.root != NONE_U32`).
+pub fn json_parse(src: str) -> JsonDoc {
+    let doc: JsonDoc = JsonDoc {
+        nodes: Vec.new<JsonNode>(),
+        children: Vec.new<u32>(),
+        pairs: Vec.new<JsonPair>(),
+        root: NONE_U32,
+        err: "",
+    }
+    let pos: u64 = 0u64
+    // Skip optional UTF-8 BOM.
+    if src.len() >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+    let r: u32 = j_parse_val(src, mut pos, mut doc, 0u32)
+    if r == NONE_U32 { return doc }
+    j_skip_ws(src, mut pos)
+    if pos != src.len() {
+        doc.err = "trailing content at $pos"
+        return doc
+    }
+    doc.root = r
+    doc
+}
+
+/// Looks up field `key` on `J_OBJ` node `obj_idx`, returning `NONE_U32` if absent.
+pub fn j_field(doc: JsonDoc, obj_idx: u32, key: str) -> u32 {
+    if obj_idx == NONE_U32 || obj_idx.to_u64() >= doc.nodes.len() { return NONE_U32 }
+    let nd: view JsonNode = doc.nodes.get_view(obj_idx.to_u64()) ?? return NONE_U32
+    if nd.kind != J_OBJ { return NONE_U32 }
+    let i: u64 = 0u64
+    let st: u64 = nd.start.to_u64()
+    let cnt: u64 = nd.count.to_u64()
+    while i < cnt {
+        if doc.pairs[st + i].key == key {
+            return doc.pairs[st + i].val
+        }
+        i += 1u64
+    }
+    NONE_U32
+}
+
+/// Returns the string value of `idx` if it is `J_STR`.
+pub fn j_str(doc: JsonDoc, idx: u32) -> Option<str> {
+    if idx == NONE_U32 { return .None }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return .None }
+    if nd.kind == J_STR { .Some(nd.text.clone()) } else { .None }
+}
+
+/// Returns the boolean value of `idx` if it is `J_BOOL`.
+pub fn j_bool(doc: JsonDoc, idx: u32) -> Option<bool> {
+    if idx == NONE_U32 { return .None }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return .None }
+    if nd.kind == J_BOOL { .Some(nd.flag) } else { .None }
+}
+
+/// Returns the `f64` value of `idx` if it is `J_NUM`.
+pub fn j_f64(doc: JsonDoc, idx: u32) -> Option<f64> {
+    if idx == NONE_U32 { return .None }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return .None }
+    if nd.kind == J_NUM { .Some(nd.num) } else { .None }
+}
+
+/// Returns the `i32` value of `idx` if it is `J_NUM`.
+pub fn j_i32(doc: JsonDoc, idx: u32) -> Option<i32> {
+    if idx == NONE_U32 { return .None }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return .None }
+    if nd.kind == J_NUM {
+        let v: i64 = if nd.flag { nd.inum } else { nd.num.to_i64() }
+        if v < -2147483648i64 { return .Some(-2147483648i32) }
+        if v > 2147483647i64 { return .Some(2147483647i32) }
+        .Some(v.to_i32())
+    } else {
+        .None
+    }
+}
+
+/// Returns array length of `idx` (`0` if not `J_ARR`).
+pub fn j_arr_len(doc: JsonDoc, idx: u32) -> u64 {
+    if idx == NONE_U32 { return 0u64 }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return 0u64 }
+    if nd.kind == J_ARR { nd.count.to_u64() } else { 0u64 }
+}
+
+/// Returns the `i`-th element node index of `J_ARR` node `idx`.
+pub fn j_arr_get(doc: JsonDoc, idx: u32, i: u64) -> u32 {
+    if idx == NONE_U32 { return NONE_U32 }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return NONE_U32 }
+    if nd.kind != J_ARR || i >= nd.count.to_u64() { return NONE_U32 }
+    doc.children[nd.start.to_u64() + i]
+}
+
+/// Parses a JSON string OR array of strings (`Either<List<String>, String>`).
+pub fn j_str_or_list(doc: JsonDoc, idx: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if idx == NONE_U32 { return out }
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return out }
+    if nd.kind == J_STR {
+        out.push(nd.text.clone())
+    } else if nd.kind == J_ARR {
+        let i: u64 = 0u64
+        while i < nd.count.to_u64() {
+            let ci: u32 = doc.children[nd.start.to_u64() + i]
+            if j_str(doc, ci) is .Some(s) {
+                out.push(move s)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn j_write_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 0x20u8 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 0xFu8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+// --- Uncompressed named-root binary NBT writer ---
+
+priv const NBT_END: u8 = 0u8
+priv const NBT_BYTE: u8 = 1u8
+priv const NBT_INT: u8 = 3u8
+priv const NBT_LONG: u8 = 4u8
+priv const NBT_DOUBLE: u8 = 6u8
+priv const NBT_STRING: u8 = 8u8
+priv const NBT_LIST: u8 = 9u8
+priv const NBT_COMPOUND: u8 = 10u8
+
+priv fn nbt_put_str(mut out: std.bytes.Bytes, s: str) {
+    let n: u64 = if s.len() > 65535u64 { 65535u64 } else { s.len() }
+    out.push_u16_be(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn nbt_tag_of_json(doc: JsonDoc, idx: u32, key: str) -> u8 {
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return NBT_END }
+    if nd.kind == J_BOOL { return NBT_BYTE }
+    if nd.kind == J_STR { return NBT_STRING }
+    if nd.kind == J_OBJ { return NBT_COMPOUND }
+    if nd.kind == J_ARR { return NBT_LIST }
+    if nd.kind == J_NUM {
+        if nd.flag {
+            if key == "Slot" && nd.inum >= -128i64 && nd.inum <= 127i64 { return NBT_BYTE }
+            if nd.inum >= -2147483648i64 && nd.inum <= 2147483647i64 { return NBT_INT }
+            return NBT_LONG
+        }
+        return NBT_DOUBLE
+    }
+    NBT_END
+}
+
+@overflow(wrap)
+priv fn nbt_put_payload(mut out: std.bytes.Bytes, doc: JsonDoc, idx: u32, tag: u8) {
+    let .Some(nd) = doc.nodes.get_view(idx.to_u64()) else { return }
+    if tag == NBT_BYTE {
+        if nd.kind == J_BOOL {
+            out.push_byte(if nd.flag { 1u8 } else { 0u8 })
+        } else {
+            out.push_byte((nd.inum & 0xFFi64).to_u8())
+        }
+    } else if tag == NBT_INT {
+        out.push_u32_be((nd.inum & 0xFFFF_FFFFi64).to_u32())
+    } else if tag == NBT_LONG {
+        out.push_u64_be(i64_to_u64_bits(nd.inum))
+    } else if tag == NBT_DOUBLE {
+        out.push_u64_be(nd.num.to_bits())
+    } else if tag == NBT_STRING {
+        nbt_put_str(mut out, nd.text)
+    } else if tag == NBT_COMPOUND {
+        let i: u64 = 0u64
+        while i < nd.count.to_u64() {
+            let p_key: str = doc.pairs[nd.start.to_u64() + i].key.clone()
+            let p_val: u32 = doc.pairs[nd.start.to_u64() + i].val
+            // Normalize legacy 1.20.4 `Count` -> `count` for 26.4.1 ItemStack NBT.
+            let out_key: str = if p_key == "Count" { "count" } else { p_key }
+            let ct: u8 = nbt_tag_of_json(doc, p_val, out_key)
+            if ct != NBT_END {
+                out.push_byte(ct)
+                nbt_put_str(mut out, out_key)
+                nbt_put_payload(mut out, doc, p_val, ct)
+            }
+            i += 1u64
+        }
+        out.push_byte(NBT_END)
+    } else if tag == NBT_LIST {
+        let cnt: u64 = nd.count.to_u64()
+        if cnt == 0u64 {
+            out.push_byte(NBT_END)
+            out.push_u32_be(0u32)
+            return
+        }
+        let first: u32 = doc.children[nd.start.to_u64()]
+        let et: u8 = nbt_tag_of_json(doc, first, "")
+        let valid: u32 = 0u32
+        let i: u64 = 0u64
+        while i < cnt {
+            if nbt_tag_of_json(doc, doc.children[nd.start.to_u64() + i], "") == et {
+                valid += 1u32
+            }
+            i += 1u64
+        }
+        out.push_byte(et)
+        out.push_u32_be(valid)
+        i = 0u64
+        while i < cnt {
+            let ci: u32 = doc.children[nd.start.to_u64() + i]
+            if nbt_tag_of_json(doc, ci, "") == et {
+                nbt_put_payload(mut out, doc, ci, et)
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Encodes a `J_OBJ` node from `doc` as uncompressed named-root binary NBT (`TAG_Compound("")`).
+pub fn json_obj_to_nbt(doc: JsonDoc, obj_idx: u32) -> Vec<u8> {
+    if obj_idx == NONE_U32 { return Vec.new<u8>() }
+    let .Some(nd) = doc.nodes.get_view(obj_idx.to_u64()) else { return Vec.new<u8>() }
+    if nd.kind != J_OBJ { return Vec.new<u8>() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(NBT_COMPOUND)
+    nbt_put_str(mut out, "")
+    nbt_put_payload(mut out, doc, obj_idx, NBT_COMPOUND)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `{SpawnData:{entity:{id:"<entity_id>"}}}` as uncompressed named-root binary NBT.
+pub fn encode_spawner_nbt(entity_id: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + entity_id.len())
+    out.push_byte(NBT_COMPOUND)
+    nbt_put_str(mut out, "")
+    out.push_byte(NBT_COMPOUND)
+    nbt_put_str(mut out, "SpawnData")
+    out.push_byte(NBT_COMPOUND)
+    nbt_put_str(mut out, "entity")
+    out.push_byte(NBT_STRING)
+    nbt_put_str(mut out, "id")
+    nbt_put_str(mut out, entity_id)
+    out.push_byte(NBT_END)
+    out.push_byte(NBT_END)
+    out.push_byte(NBT_END)
+    std.bytes.Bytes.into_vec(move out)
+}

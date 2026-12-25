@@ -1,0 +1,16 @@
+.blood/
+.marrow/
+.toolchain/
+*.clot
+*.bmod
+*.marrow
+*.dll
+*.so
+*.dylib
+*.exe
+*.jar
+out/
+dist/
+target/
+tmp/
+*.log

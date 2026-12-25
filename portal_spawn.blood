@@ -1,0 +1,194 @@
+namespace lostcities
+
+// Classic Lost Cities bed-on-2-diamond-blocks-with-6-skulls dimension portal
+// and deterministic safe-spawn chunk resolver (CavernSpawn / SphereSpawn /
+// spawnCity / spawnSphere / spawnNotInBuilding / forceSpawnInBuilding).
+
+/// Canonical dimension ID of the Lost Cities dimension.
+pub const LOSTCITY_DIM_ID: str = "lostcities:lostcity"
+
+/// Returns `true` when `base` is any vanilla bed block.
+pub fn is_bed_base(base: str) -> bool {
+    base.starts_with("minecraft:") && base.ends_with("_bed")
+}
+
+/// Returns `true` when `base` is any vanilla skull or mob head block (`AbstractSkullBlock`).
+pub fn is_skull_base(base: str) -> bool {
+    base.starts_with("minecraft:") && (base.ends_with("_skull") || base.ends_with("_head"))
+        && base != "minecraft:piston_head"
+}
+
+priv fn facing_vec(f: str) -> (i32, i32) {
+    if f == "north" { (0i32, -1i32) }
+    else if f == "south" { (0i32, 1i32) }
+    else if f == "east" { (1i32, 0i32) }
+    else if f == "west" { (-1i32, 0i32) }
+    else { (0i32, 0i32) }
+}
+
+/// Computes the 2 under-bed coordinates and 6 surrounding skull coordinates for a bed head at `(hx, hy, hz)` facing `facing`.
+/// Returns `false` if `facing` is not a cardinal direction.
+pub fn bed_portal_coords(hx: i32, hy: i32, hz: i32, facing: str, mut under: [(i32, i32, i32); 2], mut skulls: [(i32, i32, i32); 6]) -> bool {
+    let (dx, dz) = facing_vec(facing)
+    if dx == 0i32 && dz == 0i32 { return false }
+    let ox: i32 = -dx
+    let oz: i32 = -dz
+    // Clockwise in XZ: (dx, dz) -> (-dz, dx).
+    let cwx: i32 = -dz
+    let cwz: i32 = dx
+    under[0u64] = (hx, hy - 1i32, hz)
+    under[1u64] = (hx + ox, hy - 1i32, hz + oz)
+    skulls[0u64] = (hx + dx, hy, hz + dz)
+    skulls[1u64] = (hx + cwx, hy, hz + cwz)
+    skulls[2u64] = (hx - cwx, hy, hz - cwz)
+    skulls[3u64] = (hx + ox * 2i32, hy, hz + oz * 2i32)
+    skulls[4u64] = (hx + ox + cwx, hy, hz + oz + cwz)
+    skulls[5u64] = (hx + ox - cwx, hy, hz + oz - cwz)
+    true
+}
+
+priv fn live_state_canon(dim: i32, x: i32, y: i32, z: i32) -> str needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n > 256i64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+/// Checks whether `(dim, x, y, z)` (bed head OR foot) is a valid Lost Cities teleporter bed.
+/// Returns `.Some((hx, hy, hz))` for the bed head position when valid.
+pub fn check_portal_bed_live(dim: i32, x: i32, y: i32, z: i32, special_block: str) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let canon: str = live_state_canon(dim, x, y, z)
+    if !is_bed_base(state_base_name(canon)) { return .None }
+    let facing: str = state_get_prop(canon, "facing")
+    let part: str = state_get_prop(canon, "part")
+    let (dx, dz) = facing_vec(facing)
+    if dx == 0i32 && dz == 0i32 { return .None }
+    let hx: i32 = if part == "foot" { x + dx } else { x }
+    let hz: i32 = if part == "foot" { z + dz } else { z }
+    let under: [(i32, i32, i32); 2] = [(0i32, 0i32, 0i32); 2]
+    let skulls: [(i32, i32, i32); 6] = [(0i32, 0i32, 0i32); 6]
+    if !bed_portal_coords(hx, y, hz, facing, mut under, mut skulls) { return .None }
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let (ux, uy, uz) = under[i]
+        if state_base_name(live_state_canon(dim, ux, uy, uz)) != special_block { return .None }
+        i += 1u64
+    }
+    i = 0u64
+    while i < 6u64 {
+        let (sx, sy, sz) = skulls[i]
+        if !is_skull_base(state_base_name(live_state_canon(dim, sx, sy, sz))) { return .None }
+        i += 1u64
+    }
+    .Some((hx, y, hz))
+}
+
+/// Resolves a numeric Marrow dimension ID from its canonical name (for example `"lostcities:lostcity"`).
+pub fn find_dim_id_by_name(target: str) -> Option<i32> needs { marrow.WorldRead } {
+    let dims: [i32; 64] = [0i32; 64]
+    let n: u32 = marrow.WorldRead.dimension_list(mut dims)
+    let buf: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 64u64 {
+        let d: i32 = dims[i]
+        let ln: i64 = marrow.WorldRead.dimension_name(d, mut buf)
+        if ln > 0i64 && ln <= 256i64 {
+            let nm: str = std.text.from_utf8_slice(buf[0u64..ln.to_u64()]) ?? ""
+            if nm == target { return .Some(d) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads the canonical dimension name for numeric `dim` (empty if unknown).
+pub fn read_dim_name(dim: i32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let ln: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if ln > 0i64 && ln <= 256i64 {
+        return std.text.from_utf8_slice(buf[0u64..ln.to_u64()]) ?? ""
+    }
+    if dim == 0i32 { "minecraft:overworld" }
+    else if dim == -1i32 { "minecraft:the_nether" }
+    else if dim == 1i32 { "minecraft:the_end" }
+    else { "" }
+}
+
+/// Finds a deterministic safe spawn chunk `(cx, cz, y)` matching `dc.profile`'s spawn constraints.
+pub fn find_safe_spawn_chunk(mut dc: DimContext, reg: AssetRegistry) -> Option<(i32, i32, i32)> {
+    let p: LostCityProfile = profile_clone(dc.profile)
+    let max_attempts: i32 = clamp_i32(p.spawn_check_attempts, 1i32, 4096i32)
+    let checked: i32 = 0i32
+    let r: i32 = 0i32
+    while r < 48i32 && checked < max_attempts {
+        let x: i32 = -r
+        while x <= r && checked < max_attempts {
+            let z: i32 = -r
+            while z <= r && checked < max_attempts {
+                if abs_i32(x) == r || abs_i32(z) == r {
+                    checked += 1i32
+                    if spawn_chunk_ok(mut dc, reg, p, x, z) {
+                        let bi: BuildingInfo = get_building_info(mut dc, reg, x, z)
+                        return .Some((x, z, bi_city_ground(bi) + 2i32))
+                    }
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        r += 1i32
+    }
+    .None
+}
+
+priv fn spawn_chunk_ok(mut dc: DimContext, reg: AssetRegistry, p: LostCityProfile, cx: i32, cz: i32) -> bool {
+    let wx: i32 = cx * 16i32 + 8i32
+    let wz: i32 = cz * 16i32 + 8i32
+    if !p.spawn_biome.is_empty() {
+        if biome_kind_id(dc_biome(dc, cx, cz)) != p.spawn_biome { return false }
+    } else if !p.spawn_city.is_empty() {
+        let want: str = norm_lc_id(p.spawn_city)
+        let ok: bool = false
+        let i: u64 = 0u64
+        while i < reg.predef_cities.len() {
+            if reg.predef_cities[i].id == want && reg.predef_cities[i].dimension == dc.dim_id {
+                let rad: f64 = reg.predef_cities[i].radius.to_f64() * 0.8f64
+                if sq_dist_2d(reg.predef_cities[i].cx * 16i32 + 8i32, reg.predef_cities[i].cz * 16i32 + 8i32, wx, wz) < rad * rad {
+                    ok = true
+                }
+            }
+            i += 1u64
+        }
+        if !ok { return false }
+    } else if !p.spawn_sphere.is_empty() {
+        let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+        if p.spawn_sphere == "<in>" {
+            if !sp.enabled { return false }
+            let rad: f64 = sp.radius.to_f64() * 0.7f64
+            if sq_dist_2d(sp.pos_x, sp.pos_z, wx, wz) >= rad * rad { return false }
+        } else if p.spawn_sphere == "<out>" {
+            if sp.enabled {
+                let rad: f64 = sp.radius.to_f64()
+                if sq_dist_2d(sp.pos_x, sp.pos_z, wx, wz) <= rad * rad { return false }
+            }
+        }
+    }
+    let bi: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+    if p.spawn_not_in_building {
+        if bi.is_city && bi.has_building { return false }
+    } else if !p.force_spawn_buildings.is_empty() || p.force_spawn_in_building {
+        if !bi.is_city || !bi.has_building || bi.building_idx == NONE_U32 { return false }
+        if !p.force_spawn_buildings.is_empty() {
+            let bid: str = reg.buildings[bi.building_idx.to_u64()].id.clone()
+            let hit: bool = false
+            let i: u64 = 0u64
+            while i < p.force_spawn_buildings.len() {
+                if norm_lc_id(p.force_spawn_buildings[i]) == bid { hit = true }
+                i += 1u64
+            }
+            if !hit { return false }
+        }
+    }
+    true
+}

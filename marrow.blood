@@ -1,0 +1,225 @@
+// Unofficial Marrow port of McJtyMods/LostCities (MIT, 26.4-13.0.1).
+// Not made by, endorsed by, or affiliated with McJty or McJtyMods.
+Mod {
+    id: "lostcities"
+    name: "The Lost Cities (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.8"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Generates sprawling abandoned cities with buildings, multibuildings, streets, parks, highways, bridges, subways, corridors, ruins, explosions, biospheres, and the Lost City dimension. Unofficial Marrow port of McJtyMods/LostCities (26.4-13.0.1)."
+    icon: "assets/lostcities/textures/gui/icon_default.png"
+    homepage: "https://github.com/MarrowMC/lostcities"
+    issues: "https://github.com/MarrowMC/lostcities/issues"
+    repo: "https://github.com/MarrowMC/lostcities"
+    authors: ["MarrowMC", "McJty"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/lostcities" },
+        Credit { name: "McJty (upstream)", role: "Author", homepage: "https://github.com/McJtyMods/LostCities" },
+        Credit { name: "Upstream LostCities contributors (see THIRD_PARTY_NOTICES.md)", role: "Contributor", homepage: "https://github.com/McJtyMods/LostCities" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/the-lost-cities" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/the-lost-cities" }
+    ]
+    has_config_screen: true
+    update_checker: false
+    namespaces: ["lostcities"]
+    caps: [.WorldRead, .WorldWrite, .Gen, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Hud2d,
+        .Input,
+        .ChunkGen,
+        .PlayerJoin,
+        .PlayerLeave,
+        .BlockInteract,
+        .WorldLoad,
+        .WorldSave,
+        .NetC2s,
+        .NetS2c,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+        .ScreenLifecycle,
+    ]
+    commands: [
+        Command {
+            name: "lostcities"
+            aliases: ["lost"]
+            side: .Server
+            perm_level: 0
+            executable: false
+            children: [
+                Literal { name: "debug", perm_level: 0, executable: true },
+                Literal { name: "stats", perm_level: 0, executable: true },
+                Literal { name: "map", perm_level: 0, executable: true },
+                Literal { name: "config", perm_level: 0, executable: true },
+                Literal {
+                    name: "profile"
+                    perm_level: 2
+                    executable: true
+                    children: [
+                        Arg {
+                            name: "name"
+                            kind: .Word
+                            perm_level: 2
+                            executable: true
+                            suggestions: ["default", "ancient", "atlantis", "biosphere", "biosphere_caves", "cavern", "floating", "largecities", "nodamage", "onlycities", "rarecities", "safe", "space", "tallbuildings", "wasteland", "disabled"]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "saveprofile"
+                    perm_level: 2
+                    executable: false
+                    children: [
+                        Arg { name: "profile", kind: .Word, perm_level: 2, executable: true }
+                    ]
+                },
+                Literal {
+                    name: "createbuilding"
+                    perm_level: 3
+                    executable: false
+                    children: [
+                        Arg {
+                            name: "name"
+                            kind: .Ident
+                            perm_level: 3
+                            executable: true
+                            children: [
+                                Arg {
+                                    name: "floors"
+                                    kind: .Int
+                                    min: 1
+                                    max: 20
+                                    perm_level: 3
+                                    executable: true
+                                    children: [
+                                        Arg {
+                                            name: "cellars"
+                                            kind: .Int
+                                            min: 0
+                                            max: 10
+                                            perm_level: 3
+                                            executable: true
+                                            children: [
+                                                Arg { name: "pos", kind: .BlockPos, perm_level: 3, executable: true }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "createpart"
+                    perm_level: 3
+                    executable: false
+                    children: [
+                        Arg {
+                            name: "name"
+                            kind: .Ident
+                            perm_level: 3
+                            executable: true
+                            children: [
+                                Arg { name: "pos", kind: .BlockPos, perm_level: 3, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "locate"
+                    perm_level: 3
+                    executable: false
+                    children: [
+                        Arg { name: "name", kind: .Ident, perm_level: 3, executable: true }
+                    ]
+                },
+                Literal {
+                    name: "locatepart"
+                    perm_level: 3
+                    executable: false
+                    children: [
+                        Arg { name: "name", kind: .Ident, perm_level: 3, executable: true }
+                    ]
+                },
+                Literal { name: "editpart", perm_level: 3, executable: true },
+                Literal { name: "resumeedit", perm_level: 3, executable: true },
+                Literal { name: "listparts", perm_level: 3, executable: true },
+                Literal {
+                    name: "exportpart"
+                    perm_level: 3
+                    executable: false
+                    children: [
+                        Arg { name: "name", kind: .Word, perm_level: 3, executable: true }
+                    ]
+                },
+                Literal { name: "update", perm_level: 1, executable: true },
+                Literal { name: "refreshworld", perm_level: 1, executable: true },
+                Literal { name: "revert", perm_level: 1, executable: true },
+                Literal {
+                    name: "palette"
+                    perm_level: 1
+                    executable: false
+                    children: [
+                        Literal {
+                            name: "inspect"
+                            perm_level: 1
+                            executable: true
+                            children: [
+                                Arg { name: "pos", kind: .BlockPos, perm_level: 1, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "set"
+                            perm_level: 1
+                            executable: false
+                            children: [
+                                Arg {
+                                    name: "pos"
+                                    kind: .BlockPos
+                                    perm_level: 1
+                                    executable: false
+                                    children: [
+                                        Arg { name: "state", kind: .Greedy, perm_level: 1, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "split"
+                            perm_level: 1
+                            executable: false
+                            children: [
+                                Arg {
+                                    name: "pos"
+                                    kind: .BlockPos
+                                    perm_level: 1
+                                    executable: false
+                                    children: [
+                                        Arg { name: "state", kind: .Greedy, perm_level: 1, executable: true }
+                                    ]
+                                }
+                            ]
+                        },
+                        Literal {
+                            name: "shared"
+                            perm_level: 1
+                            executable: false
+                            children: [
+                                Arg { name: "args", kind: .Greedy, perm_level: 1, executable: true }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+    deps: []
+}

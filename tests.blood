@@ -1,0 +1,455 @@
+namespace lostcities
+
+// Unit, property, determinism, @budget(max_heap_allocs: 0), codec, security,
+// and SimHost tests for The Lost Cities.
+
+priv fn build_mini_assets() -> AssetRegistry {
+    let reg: AssetRegistry = assets_new()
+    assert assets_load_json(mut reg, "variants", "stonebrick", r##"{"blocks":[{"random":16,"block":"minecraft:cracked_stone_bricks"},{"random":1000,"block":"minecraft:stone_bricks"}]}"##)
+    assert assets_load_json(mut reg, "palettes", "common", r##"{"palette":[
+        {"char":" ","block":"minecraft:air"},
+        {"char":"~","block":"minecraft:structure_void"},
+        {"char":"#","block":"minecraft:gray_terracotta","damaged":"minecraft:iron_bars"},
+        {"char":"a","block":"minecraft:glass_pane"},
+        {"char":"@","frompalette":"#"},
+        {"char":"S","block":"minecraft:smooth_stone_slab[type=double]"},
+        {"char":"b","block":"minecraft:structure_void"},
+        {"char":"B","block":"minecraft:bricks"},
+        {"char":"y","variant":"stonebrick","damaged":"minecraft:iron_bars"},
+        {"char":"x","variant":"stonebrick"},
+        {"char":"v","variant":"stonebrick"},
+        {"char":"w","block":"minecraft:cobblestone_wall"},
+        {"char":"+","block":"minecraft:glass"},
+        {"char":"Z","block":"minecraft:light_blue_stained_glass"},
+        {"char":"9","block":"minecraft:cyan_terracotta"},
+        {"char":"}","block":"minecraft:cobblestone"},
+        {"char":"C","block":"minecraft:chest[facing=north]","loot":"chestloot"},
+        {"char":"1","block":"minecraft:spawner","mob":"easymobs"},
+        {"char":"T","block":"minecraft:wall_torch[facing=north]","torch":true},
+        {"char":";","block":"minecraft:furnace","tag":{"Items":[{"Slot":0,"id":"minecraft:coal","count":10}]}},
+        {"char":"\\","block":"minecraft:cobweb"},
+        {"char":"r","block":"minecraft:rail[shape=east_west]"}
+    ]}"##)
+    let full_row: str = "################"
+    let wall_row: str = "#aa@        @aa#"
+    let mid_row: str = "#   C  1  T ;  #"
+    let part_json: str = "{\"xsize\":16,\"zsize\":16,\"slices\":["
+    let s0: str = "[\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\",\"$full_row\"]"
+    let s1: str = "[\"$full_row\",\"$wall_row\",\"$wall_row\",\"$mid_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$full_row\"]"
+    let s2: str = "[\"$full_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$wall_row\",\"$full_row\"]"
+    part_json.push("$s0,$s1,$s2,$s2,$s2,$s0]}")
+    assert assets_load_json(mut reg, "parts", "b_floor", part_json)
+    assert assets_load_json(mut reg, "parts", "b_top", "{\"xsize\":16,\"zsize\":16,\"slices\":[$s0]}")
+    let sr: str = "SSSSSSSSSSSSSSSS"
+    let ss: str = "[\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\",\"$sr\"]"
+    let s_names: [str; 12] = [
+        "street_full", "street_straight", "street_end", "street_bend", "street_t", "street_none",
+        "street_all", "street_stair", "bridge_open", "highway_open", "highway_bridge", "highway_tunnel",
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert assets_load_json(mut reg, "parts", s_names[i], "{\"xsize\":16,\"zsize\":16,\"slices\":[$ss]}")
+        i += 1u64
+    }
+    let rr: str = "rrrrrrrrrrrrrrrr"
+    let rs: str = "[\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\",\"$rr\"]"
+    let r_names: [str; 10] = [
+        "rails_horizontal", "rails_vertical", "rails_3split", "rails_bend", "rails_down1", "rails_down2",
+        "station_underground", "station_underground_stairs", "station_open", "station_staircase",
+    ]
+    i = 0u64
+    while i < 10u64 {
+        assert assets_load_json(mut reg, "parts", r_names[i], "{\"xsize\":16,\"zsize\":16,\"slices\":[$s0,$rs]}")
+        i += 1u64
+    }
+    assert assets_load_json(mut reg, "buildings", "building1", r##"{"filler":"#","rubble":"}","parts":[{"top":false,"part":"b_floor"},{"top":true,"part":"b_top"}]}"##)
+    assert assets_load_json(mut reg, "multibuildings", "multi1", r##"{"dimx":2,"dimz":2,"buildings":[["building1","building1"],["building1","building1"]]}"##)
+    assert assets_load_json(mut reg, "styles", "standard", r##"{"randompalettes":[[{"factor":1.0,"palette":"common"}]]}"##)
+    assert assets_load_json(mut reg, "styles", "outside", r##"{"randompalettes":[[{"factor":1.0,"palette":"common"}]]}"##)
+    assert assets_load_json(mut reg, "citystyles", "citystyle_common", r##"{
+        "stuff_tags":["rubble"],
+        "streetblocks":{"border":"y","wall":"w","street":"S","streetbase":"b","streetvariant":"B"},
+        "selectors":{
+            "buildings":[{"factor":1.0,"value":"building1"}],
+            "multibuildings":[{"factor":1.0,"value":"multi1"}],
+            "bridges":[{"factor":1.0,"value":"bridge_open"}]
+        }
+    }"##)
+    assert assets_load_json(mut reg, "citystyles", "citystyle_standard", r##"{"style":"standard","inherit":"citystyle_common"}"##)
+    assert assets_load_json(mut reg, "citystyles", "citystyle_border", r##"{"style":"standard","inherit":"citystyle_common","buildingsettings":{"maxfloors":1,"maxcellars":1,"buildingchance":0.2},"selectors":{"multibuildings":[]}}"##)
+    assert assets_load_json(mut reg, "worldstyles", "standard", r##"{
+        "outsidestyle":"outside","bridgesupport":"v","highwaysupport":"v",
+        "multisettings":{"areasize":10,"minimum":2,"maximum":4,"attempts":40},
+        "citystyles":[{"factor":1.0,"citystyle":"citystyle_standard"}]
+    }"##)
+    assert assets_load_json(mut reg, "conditions", "chestloot", r##"{"values":[{"factor":1,"value":"lostcities:chests/lostcitychest"}]}"##)
+    assert assets_load_json(mut reg, "conditions", "easymobs", r##"{"values":[{"factor":1,"value":"minecraft:zombie"},{"factor":1,"value":"minecraft:skeleton"}]}"##)
+    assert assets_load_json(mut reg, "stuff", "cobweb", r##"{"tags":["rubble"],"column":"\\","mincount":1,"maxcount":3,"attempts":4,"inbuilding":true,"upperblocks":{"excluding":["minecraft:air"]}}"##)
+    assets_finalize(mut reg)
+    assert reg.ready
+    assert reg.error_count == 0u32
+    reg
+}
+
+test "pack_cc_floor_div_and_rng_determinism" {
+    let k: u64 = pack_cc(-17i32, 42i32)
+    let (x, z) = unpack_cc(k)
+    assert x == -17i32 && z == 42i32
+    assert floor_div_i32(-1i32, 16i32) == -1i32
+    assert floor_mod_i32(-1i32, 16i32) == 15i32
+    assert floor_mod_i32(-16i32, 16i32) == 0i32
+    let r1: JavaRng = jrng_new(12345u64)
+    let r2: JavaRng = jrng_new(12345u64)
+    assert jrng_next_int(mut r1, 1000i32) == jrng_next_int(mut r2, 1000i32)
+    let q1: QualityRng = qrng_new(999u64)
+    let q2: QualityRng = qrng_new(999u64)
+    assert qrng_next_u64(mut q1) == qrng_next_u64(mut q2)
+}
+
+test "transform_rotate_mirror_and_rail_shapes" {
+    let i: u64 = 0u64
+    while i < TRANSFORM_COUNT {
+        let t: Transform = transform_from_idx(i)
+        let inv: Transform = transform_opposite(t)
+        let rx: i32 = transform_x(t, 3i32, 11i32)
+        let rz: i32 = transform_z(t, 3i32, 11i32)
+        assert transform_x(inv, rx, rz) == 3i32
+        assert transform_z(inv, rx, rz) == 11i32
+        i += 1u64
+    }
+    assert transform_rail_shape(.Rotate90, "north_south") == "east_west"
+    assert transform_rail_shape(.MirrorX, "ascending_east") == "ascending_west"
+    assert transform_rail_shape(.Rotate180, "south_east") == "north_west"
+}
+
+test "partial_blockstate_property_merge" {
+    let def: str = "minecraft:chest[facing=north,type=single,waterlogged=false]"
+    assert merge_state_props(def, "minecraft:chest[facing=east]") == "minecraft:chest[facing=east,type=single,waterlogged=false]"
+    let st_def: str = "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+    assert merge_state_props(st_def, "minecraft:oak_stairs[half=top,facing=west]") == "minecraft:oak_stairs[facing=west,half=top,shape=straight,waterlogged=false]"
+}
+
+test "json_parser_and_nbt_encoding" {
+    let doc: JsonDoc = json_parse(r##"{"Items":[{"Slot":0,"id":"minecraft:coal","Count":10}]}"##)
+    assert doc.root != NONE_U32
+    let nbt: Vec<u8> = json_obj_to_nbt(doc, doc.root)
+    assert nbt.len() > 20u64
+    assert nbt[0u64] == 10u8 // TAG_Compound
+    let sp: Vec<u8> = encode_spawner_nbt("minecraft:zombie")
+    assert sp[0u64] == 10u8 && sp[sp.len() - 1u64] == 0u8
+    let bad: JsonDoc = json_parse("{unclosed")
+    assert bad.root == NONE_U32
+}
+
+test "all_17_profiles_valid_and_json_roundtrip" {
+    let reg: ProfileRegistry = profiles_standard()
+    assert reg.items.len() == 17u64
+    assert profiles_public_names(reg).len() == 15u64
+    assert PROFILE_KEY_COUNT == 163u64
+    let i: u64 = 0u64
+    while i < reg.items.len() {
+        assert profile_validate(reg.items[i]).is_empty()
+        let js: str = profile_to_json(reg.items[i], true)
+        let .Some(rt) = profile_from_json(reg.items[i].name, js) else {
+        assert false
+        return
+    }
+        assert rt.landscape_type == reg.items[i].landscape_type
+        assert rt.groundlevel == reg.items[i].groundlevel
+        assert rt.sealevel == reg.items[i].sealevel
+        assert rt.building_maxfloors == reg.items[i].building_maxfloors
+        assert rt.generate_spawners == reg.items[i].generate_spawners
+        i += 1u64
+    }
+    // Atomic cross-field validation rejection.
+    let p: LostCityProfile = profile_default("t", false)
+    let err: str = profile_set_str(mut p, "lostcity.buildingMinFloors", "20")
+    assert !err.is_empty()
+    assert p.building_minfloors == 0i32
+    assert profile_set_str(mut p, "lostcity.buildingMaxFloors", "12").is_empty()
+    assert p.building_maxfloors == 12i32
+}
+
+test "compiled_palette_frompalette_and_zero_alloc_hot_paths" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let cp: CompiledPalette = cp_new()
+    let pid: u32 = reg.palette_idx.lookup("lostcities:common") ?? NONE_U32
+    let one: [u32; 1] = [pid]
+    cp_add_palettes(mut cp, reg, st, one)
+    assert cp_is_defined(cp, '@')
+    assert cp_get_idx(cp, '@', 0u32, 0u32) == cp_get_idx(cp, '#', 0u32, 0u32)
+    assert !cp_is_simple(cp, 'y')
+    assert cp_damaged(cp, cp_get_idx(cp, '#', 0u32, 0u32)) == st.iron_bars
+    // Verify CityStyle inheritance (border overrides multibuildings to empty, inherits buildings).
+    let bci: u32 = find_citystyle_idx(reg, "citystyle_border")
+    assert reg.citystyles[bci.to_u64()].multibuildings.is_empty()
+    assert !reg.citystyles[bci.to_u64()].buildings.is_empty()
+    // Exercise @budget(max_heap_allocs: 0) wrappers.
+    let cd: ChunkDriver = cd_new()
+    cd_fill_flat(mut cd, st, -64i32, 384i32, 70i32)
+    let pn: Perlin4 = perlin14_new(42u64, 4u32)
+    let pi: u32 = find_part_idx(reg, "b_top")
+    hot_path_zero_alloc_check(mut cd, st, cp, reg.parts[pi.to_u64()], pn)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_check(mut cd: ChunkDriver, st: StateTable, cp: CompiledPalette, part: BuildingPart, pn: Perlin4) {
+    let rng: JavaRng = jrng_new(7u64)
+    let _v: f64 = perlin_value(pn, 1.25f64, -3.5f64)
+    perlin_region_16(pn, mut cd.buf_rubble, 0.0f64, 0.0f64, 0.0625f64, 0.0625f64, 1.0f64)
+    let _s: u32 = cp_get(cp, 'y', mut rng, st.air)
+    let _top: i32 = stamp_part_fast(mut cd, st, cp, part, .Rotate90, 0i32, 72i32, 0i32, .Air, 63i32, st.water, false, false, mut rng)
+    cd_correct_connections(mut cd, st)
+    let _h: u64 = cd_hash(cd)
+}
+
+test "order_independent_determinism_9x9_city" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    let p1: LostCityProfile = profiles_get(profs, "onlycities") ?? profile_default("onlycities", true)
+    p1.highway_generation_mode = .Legacy
+    p1.generate_lighting = true
+    let p2: LostCityProfile = profile_clone(p1)
+    let dc1: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 0x6D61_7272u64, -64i32, 384i32, 63i32, profile_clone(p1), move p1, false, .HierarchicalGridV1, .Legacy, reg, st)
+    let dc2: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 0x6D61_7272u64, -64i32, 384i32, 63i32, profile_clone(p2), move p2, false, .HierarchicalGridV1, .Legacy, reg, st)
+    let cd: ChunkDriver = cd_new()
+    let fwd: Vec<u64> = Vec.filled<u64>(81u64, 0u64)
+    let buildings: u32 = 0u32
+    let multis: u32 = 0u32
+    let loots: u32 = 0u32
+    let z: i32 = 0i32
+    while z < 9i32 {
+        let x: i32 = 0i32
+        while x < 9i32 {
+            cd_fill_flat(mut cd, st, -64i32, 384i32, 70i32)
+            let bi: BuildingInfo = generate_chunk(mut cd, mut dc1, reg, st, x - 4i32, z - 4i32)
+            if bi.has_building { buildings += 1u32 }
+            if multi_is_multi(bi.multi_pos) { multis += 1u32 }
+            loots += cd.loots.len().to_u32()
+            fwd[(z * 9i32 + x).to_u64()] = cd_hash(cd)
+            x += 1i32
+        }
+        z += 1i32
+    }
+    assert buildings > 10u32
+    assert loots > 0u32
+    // Reverse order on a completely fresh DimContext must be bit-identical!
+    z = 8i32
+    while z >= 0i32 {
+        let x: i32 = 8i32
+        while x >= 0i32 {
+            cd_fill_flat(mut cd, st, -64i32, 384i32, 70i32)
+            let _ = generate_chunk(mut cd, mut dc2, reg, st, x - 4i32, z - 4i32)
+            assert cd_hash(cd) == fwd[(z * 9i32 + x).to_u64()]
+            x -= 1i32
+        }
+        z -= 1i32
+    }
+    // Check multibuilding seam continuity (all 4 cells share floors/cellars/city_level/palette).
+    if multis > 0u32 {
+        let cz: i32 = -4i32
+        while cz <= 4i32 {
+            let cx: i32 = -4i32
+            while cx <= 4i32 {
+                let b: BuildingInfo = get_building_info(mut dc1, reg, cx, cz)
+                if multi_is_multi(b.multi_pos) && !multi_is_top_left(b.multi_pos) {
+                    let tl: BuildingInfo = get_building_info(mut dc1, reg, cx - b.multi_pos.x, cz - b.multi_pos.z)
+                    assert b.floors == tl.floors && b.cellars == tl.cellars && b.city_level == tl.city_level
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+    }
+}
+
+test "all_17_profiles_generate_cleanly_including_spheres_and_atlantis" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    let cd: ChunkDriver = cd_new()
+    let i: u64 = 0u64
+    while i < profs.items.len() {
+        let p: LostCityProfile = profile_clone(profs.items[i])
+        let has_out: bool = !p.citysphere_outside_profile.is_empty()
+        let out_p: LostCityProfile = if has_out { profiles_get(profs, p.citysphere_outside_profile) ?? profile_clone(p) } else { profile_clone(p) }
+        let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 1337u64, -64i32, 384i32, 63i32, move p, move out_p, has_out, .HierarchicalGridV1, .Legacy, reg, st)
+        cd_fill_flat(mut cd, st, -64i32, 384i32, 70i32)
+        let _ = generate_chunk(mut cd, mut dc, reg, st, 8i32, 8i32)
+        i += 1u64
+    }
+}
+
+test "railway_highway_and_sphere_continuity" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    let p: LostCityProfile = profiles_get(profs, "onlycities") ?? profile_default("onlycities", true)
+    let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 42u64, -64i32, 384i32, 63i32, profile_clone(p), move p, false, .HierarchicalGridV1, .IntercityNetworkV1, reg, st)
+    // Station at (cx=-1, cz=9) -> mx=0, mz=10 on default 10-chunk grid.
+    let ri: RailChunkInfo = get_rail_info(mut dc, reg, -1i32, 9i32)
+    assert rail_is_station(ri.kind)
+    // Three-split at (cx=4, cz=9) -> mx=5, mz=10.
+    assert get_rail_info(mut dc, reg, 4i32, 9i32).kind == .ThreeSplit
+    // Vertical line at (cx=4, cz=5).
+    assert get_rail_info(mut dc, reg, 4i32, 5i32).kind == .Vertical
+    // Sphere test in `space` profile.
+    let sp_p: LostCityProfile = profiles_get(profs, "space") ?? profile_default("space", true)
+    sp_p.citysphere_chance = 1.0f32
+    let vo: LostCityProfile = profiles_get(profs, "void_outside") ?? profile_default("void_outside", false)
+    let sdc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 42u64, -64i32, 384i32, 63i32, move sp_p, move vo, true, .HierarchicalGridV1, .Legacy, reg, st)
+    let sp: CitySphere = get_city_sphere(mut sdc, reg, 8i32, 8i32)
+    assert sp.enabled && sp.radius >= 50.0f32
+    assert sphere_fully_inside(mut sdc, reg, 8i32, 8i32)
+}
+
+test "bed_portal_coords_codec_corruption_and_spoofed_c2s" {
+    let under: [(i32, i32, i32); 2] = [(0i32, 0i32, 0i32); 2]
+    let skulls: [(i32, i32, i32); 6] = [(0i32, 0i32, 0i32); 6]
+    assert bed_portal_coords(10i32, 70i32, 20i32, "north", mut under, mut skulls)
+    assert under[0u64] == (10i32, 69i32, 20i32)
+    assert under[1u64] == (10i32, 69i32, 21i32)
+    assert is_skull_base("minecraft:skeleton_skull")
+    assert is_skull_base("minecraft:zombie_head")
+    assert !is_skull_base("minecraft:piston_head")
+    assert is_bed_base("minecraft:red_bed")
+
+    // Save blob round-trip + corruption rejection.
+    let d: WorldSaveData = world_save_default()
+    d.selected_profile = "tallbuildings"
+    d.initialized = true
+    d.saved_profiles.push(("myprof", "{}"))
+    let enc: Vec<u8> = encode_world_save(d)
+    let .Some(dec) = decode_world_save(enc.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.selected_profile == "tallbuildings" && dec.initialized && dec.saved_profiles.len() == 1u64
+    // Flip 1 byte -> must fail closed.
+    let bad: Vec<u8> = enc.slice(0u64, enc.len())
+    bad[6u64] ^= 0x01u8
+    assert decode_world_save(bad.view_of()) is .None
+    // Truncate -> must fail closed.
+    assert decode_world_save(enc[0u64..10u64]) is .None
+
+    // C2S/S2C strict validation.
+    let p_ok: Vec<u8> = encode_c2s_set_profile("ancient", "")
+    assert decode_c2s(p_ok.view_of()) is .Some
+    let p_bad: Vec<u8> = encode_c2s_set_profile("../evil", "")
+    assert decode_c2s(p_bad.view_of()) is .None
+    let p_tag: [u8; 2] = [99u8, 0u8]
+    assert decode_c2s(p_tag) is .None
+
+    // Command parser + permission levels.
+    assert lc_cmd_perm(parse_lc_command("/lostcities debug", 0i32, 70i32, 0i32)) == 0u8
+    assert lc_cmd_perm(parse_lc_command("/lost stats", 0i32, 70i32, 0i32)) == 0u8
+    assert lc_cmd_perm(parse_lc_command("/lostcities update", 0i32, 70i32, 0i32)) == 1u8
+    assert lc_cmd_perm(parse_lc_command("/lostcities profile ancient", 0i32, 70i32, 0i32)) == 2u8
+    assert lc_cmd_perm(parse_lc_command("/lostcities createpart lostcities:b_top ~ ~ ~", 10i32, 70i32, 20i32)) == 3u8
+    assert parse_lc_command("/other foo", 0i32, 0i32, 0i32) is .NotOurs
+}
+
+test "damage_area_and_ruins_and_corridor_and_bridge_and_spawn" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    // Force high explosion chance and verify DamageArea respects SF_NOT_BREAK (bedrock).
+    let p: LostCityProfile = profiles_get(profs, "onlycities") ?? profile_default("onlycities", true)
+    p.explosion_chance = 1.0f32
+    p.explosion_minradius = 20i32
+    p.explosion_maxradius = 25i32
+    let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 77u64, -64i32, 384i32, 63i32, profile_clone(p), move p, false, .HierarchicalGridV1, .Legacy, reg, st)
+    let da: DamageArea = compute_damage_area(mut dc, reg, 0i32, 0i32, false)
+    assert !da.explosions.is_empty()
+    let cp: CompiledPalette = cp_new()
+    let rng: JavaRng = jrng_new(1u64)
+    assert da_damage_block(st, cp, st.bedrock, 0i32, 63i32, st.water, 100.0f32, mut rng) == st.bedrock
+    assert da_damage_block(st, cp, st.stone, 80i32, 63i32, st.water, 100.0f32, mut rng) == st.air
+    assert da_damage_block(st, cp, st.stone, 50i32, 63i32, st.water, 100.0f32, mut rng) == st.water
+
+    // Spawn resolver: biosphere <in> finds a chunk strictly inside an enabled sphere.
+    let bp: LostCityProfile = profiles_get(profs, "biosphere") ?? profile_default("biosphere", true)
+    bp.citysphere_chance = 1.0f32
+    let bw: LostCityProfile = profiles_get(profs, "bio_wasteland") ?? profile_default("bio_wasteland", false)
+    let bdc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 99u64, -64i32, 384i32, 63i32, move bp, move bw, true, .HierarchicalGridV1, .Legacy, reg, st)
+    let .Some((scx, scz, _sy)) = find_safe_spawn_chunk(mut bdc, reg) else {
+        assert false
+        return
+    }
+    assert sphere_intersects(mut bdc, reg, scx, scz)
+
+    // Structure avoidance oracle rejects entire multibuilding or chunk.
+    let _ = dc.avoid_oracle.insert(pack_cc(0i32, 0i32))
+    dim_ctx_clear_caches(mut dc)
+    let cc: ChunkChars = get_chunk_chars(mut dc, reg, 0i32, 0i32)
+    assert !cc.is_city && cc.direct_avoid
+}
+
+test "gui_state_sync_and_preview_map_all_tabs" {
+    let profs: ProfileRegistry = profiles_standard()
+    let reg: AssetRegistry = build_mini_assets()
+    let g: GuiState = gui_state_new()
+    gui_sync_from_profile(mut g, profs, "biosphere")
+    assert g.selected == "biosphere" && !g.is_custom
+    let t: u8 = 0u8
+    while t < 4u8 {
+        g.tab = t
+        gui_rebuild_preview(mut g, profs, reg)
+        assert !g.preview_dirty
+        assert g.preview_rgba.len() == (PREVIEW_N * PREVIEW_N).to_u64()
+        t += 1u8
+    }
+    gui_sync_from_profile(mut g, profs, "")
+    gui_rebuild_preview(mut g, profs, reg)
+    assert g.preview_rgba[0u64] == 0x2026_20FFu32
+}
+
+test "simhost_lifecycle_config_save_and_corrupt_blob" {
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("selectedProfile", "ancient")
+        on_init()
+        on_world_load()
+        on_world_save()
+        // Verify saved blob exists and decodes cleanly.
+        let empty: [u8; 0] = []
+        let need: i64 = marrow.Save.load_blob(SAVE_KEY_WORLD, mut empty)
+        assert need > 24i64
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        let got: i64 = marrow.Save.load_blob(SAVE_KEY_WORLD, mut buf.view_of_mut())
+        assert got == need
+        let dec_opt: Option<WorldSaveData> = decode_world_save(buf.view_of())
+        assert dec_opt is .Some
+        if dec_opt is .Some(d) {
+            assert d.selected_profile == "ancient" && d.initialized
+        }
+        // Overwrite with corrupt bytes and verify on_world_load fails closed without trapping.
+        let junk: [u8; 32] = [0xABu8; 32]
+        assert marrow.Save.save_blob(SAVE_KEY_WORLD, junk)
+        on_world_load()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "predefined_city_and_dimension_profile_resolution" {
+    let reg: AssetRegistry = build_mini_assets()
+    assert assets_load_json(mut reg, "predefinedcities", "capitol", r##"{"dimension":"minecraft:overworld","chunkx":5,"chunkz":5,"radius":80,"buildings":[{"building":"building1","chunkx":0,"chunkz":0,"preventruins":true}],"streets":[{"chunkx":1,"chunkz":0}]}"##)
+    assert assets_load_json(mut reg, "predefinedspheres", "dome1", r##"{"dimension":"minecraft:overworld","chunkx":20,"chunkz":20,"radius":64}"##)
+    assert find_predef_city(reg, "minecraft:overworld", 5i32, 5i32) == 0u32
+    assert find_predef_building(reg, "minecraft:overworld", 5i32, 5i32).is_some()
+    assert is_predef_street(reg, "minecraft:overworld", 6i32, 5i32)
+
+    let cfg: ModConfig = mod_config_default()
+    let profs: ProfileRegistry = profiles_standard()
+    assert resolve_dim_profile_name(cfg, profs, "lostcities:lostcity", "", "") == "biosphere"
+    assert resolve_dim_profile_name(cfg, profs, "minecraft:overworld", "", "") == ""
+    assert resolve_dim_profile_name(cfg, profs, "minecraft:overworld", "atlantis", "default") == "atlantis"
+}

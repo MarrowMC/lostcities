@@ -1,0 +1,672 @@
+namespace lostcities
+
+// Authentic Minecraft-native `GuiLCConfig` (Profile Selector, Customizer,
+// 6 category tabs including searchable 163-key `All` page, real 128x128
+// profile thumbnail icon via `Ui.sprite`, and live deterministic 36x36-chunk
+// 2D city preview map). Strictly 0px radius, 9-slice bevels, recessed wells,
+// GL_NEAREST, integer-pixel snapped, Mojangles Regular with 1px drop shadow.
+
+/// Local Marrow screen ID for `GuiLCConfig` (`"LC"`).
+pub const SCREEN_ID_CONFIG: u16 = 0x4C43u16
+
+/// Preview map grid width/height in chunks.
+pub const PREVIEW_N: i32 = 36i32
+
+priv const COL_BACKDROP: u32 = 0x0C0C_0CBDu32
+priv const COL_OUTLINE: u32 = 0x0606_06FFu32
+priv const COL_PANEL: u32 = 0x2222_22FFu32
+priv const COL_WELL: u32 = 0x1414_14FFu32
+priv const COL_ROW_SEL: u32 = 0x3E3E_3EFFu32
+priv const COL_ROW_HOV: u32 = 0x2E2E_2EFFu32
+priv const COL_TAB_ACT: u32 = 0x4444_44FFu32
+priv const COL_TAB_HI: u32 = 0xF2F2_EFFFu32
+priv const COL_INK: u32 = 0xF2F2_EFFFu32
+priv const COL_INK2: u32 = 0xB5B5_B0FFu32
+priv const COL_INK3: u32 = 0x8080_7CFFu32
+priv const COL_OK: u32 = 0x6BD5_86FFu32
+priv const COL_WARN: u32 = 0xF2CF_76FFu32
+priv const COL_ERR: u32 = 0xF174_71FFu32
+priv const COL_AQUA: u32 = 0x7AD7_F0FFu32
+
+/// Client-side state for `GuiLCConfig`.
+pub struct GuiState {
+    /// Whether the config screen is logically open.
+    pub open: bool
+    /// Whether `gui_screen_open()` has been observed true since opening.
+    pub saw_open: bool
+    /// Grace ticks before treating `gui_screen_open() == false` as closed.
+    pub grace_ticks: u8
+    /// Pending open request (deferred 1 client tick to survive `ChatScreen` closing).
+    pub pending_open: bool
+    /// Selected profile name (`""` = Disabled).
+    pub selected: str
+    /// Working draft of `customized` (or copy of selected profile for display/editing).
+    pub draft: LostCityProfile
+    /// Whether `draft` is editable (`selected == "customized"`).
+    pub is_custom: bool
+    /// Active tab index (`0=Cities, 1=Buildings, 2=Damage, 3=Transport, 4=Various, 5=All`).
+    pub tab: u8
+    /// Search filter on the `All` tab.
+    pub search: str
+    /// Currently edited key in the `All` tab (empty if none).
+    pub edit_key: str
+    /// Draft text buffer for the active `edit_key`.
+    pub edit_buf: str
+    /// Inline validation error or status message.
+    pub status: str
+    /// True when `status` is an error.
+    pub status_err: bool
+    /// Preview map seed (randomized by `Rnd`, does not affect world seed).
+    pub preview_seed: u64
+    /// Whether `preview_rgba` needs recomputing.
+    pub preview_dirty: bool
+    /// Cached `PREVIEW_N * PREVIEW_N` `0xRRGGBBAA` preview cells.
+    pub preview_rgba: Vec<u32>
+    /// Cached profile-list scroll index.
+    pub prof_scroll: i32
+    /// Cached `All`-tab scroll index.
+    pub all_scroll: i32
+    /// Pending commit action (`0=none, 1=done, 2=cancel`).
+    pub action: u8
+    /// Last profile reported by server via `PacketReturnProfileToClient`.
+    pub server_profile: str
+}
+
+/// Creates default `GuiState`.
+pub fn gui_state_new() -> GuiState {
+    GuiState {
+        open: false, saw_open: false, grace_ticks: 0u8, pending_open: false,
+        selected: "default",
+        draft: profile_default("default", true),
+        is_custom: false,
+        tab: 0u8,
+        search: "", edit_key: "", edit_buf: "",
+        status: "", status_err: false,
+        preview_seed: 3439249320423u64,
+        preview_dirty: true,
+        preview_rgba: Vec.filled<u32>((PREVIEW_N * PREVIEW_N).to_u64(), 0x1E2A_1EFFu32),
+        prof_scroll: 0i32, all_scroll: 0i32,
+        action: 0u8,
+        server_profile: "",
+    }
+}
+
+/// Prepares `GuiState` with the currently active profile before opening.
+pub fn gui_sync_from_profile(mut g: GuiState, reg: ProfileRegistry, active_name: str) {
+    g.selected = active_name.clone()
+    g.is_custom = active_name == "customized"
+    if !active_name.is_empty() {
+        if profiles_get(reg, active_name) is .Some(p) {
+            g.draft = move p
+        } else {
+            g.selected = "default"
+            g.draft = profiles_get(reg, "default") ?? profile_default("default", true)
+        }
+    } else {
+        g.draft = profiles_get(reg, "default") ?? profile_default("default", true)
+    }
+    g.edit_key = ""
+    g.edit_buf = ""
+    g.status = ""
+    g.status_err = false
+    g.action = 0u8
+    g.preview_dirty = true
+}
+
+/// Recomputes the `36x36` deterministic 2D preview map into `g.preview_rgba`.
+pub fn gui_rebuild_preview(mut g: GuiState, profiles: ProfileRegistry, assets: AssetRegistry) {
+    g.preview_dirty = false
+    let n: i32 = PREVIEW_N
+    if g.selected.is_empty() {
+        let i: u64 = 0u64
+        while i < g.preview_rgba.len() {
+            g.preview_rgba[i] = 0x2026_20FFu32
+            i += 1u64
+        }
+        return
+    }
+    let p: LostCityProfile = profile_clone(g.draft)
+    let out_p: LostCityProfile = if !p.citysphere_outside_profile.is_empty() {
+        profiles_get(profiles, p.citysphere_outside_profile) ?? profile_clone(p)
+    } else {
+        profile_clone(p)
+    }
+    let has_out: bool = !p.citysphere_outside_profile.is_empty()
+    let sm: StreetGenMode = p.street_generation_mode
+    // Use fast legacy highway preview only when legacy; intercity is also cached and fast.
+    let hm: HighwayGenMode = p.highway_generation_mode
+    let dummy_st: StateTable = state_table_new(false)
+    let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", g.preview_seed, -64i32, 384i32, 63i32, move p, move out_p, has_out, sm, hm, assets, dummy_st)
+    let z: i32 = 0i32
+    while z < n {
+        let x: i32 = 0i32
+        while x < n {
+            let cx: i32 = x - n / 2i32
+            let cz: i32 = z - n / 2i32
+            let col: u32 = 0x2D4A_2AFFu32 // grass wilderness
+            if dc.profile.sealevel > dc.profile.groundlevel { col = 0x1D44_6EFFu32 }
+            else if profile_is_space(dc.profile) { col = 0x1010_18FFu32 }
+            else if profile_is_cavern(dc.profile) { col = 0x2420_20FFu32 }
+            else if dc.profile.avoid_foliage { col = 0x5E52_3CFFu32 }
+            let in_sp: bool = dc_uses_spheres(dc) && sphere_intersects(mut dc, assets, cx, cz)
+            let on_sp: bool = dc_uses_spheres(dc) && sphere_on_border(mut dc, assets, cx, cz)
+            if on_sp {
+                col = 0x7AD7_F0FFu32
+            } else {
+                let cf: f32 = get_city_factor(mut dc, assets, cx, cz)
+                let is_c: bool = is_city_raw(mut dc, assets, cx, cz)
+                if g.tab == 0u8 || g.tab == 4u8 || g.tab == 5u8 {
+                    if is_c {
+                        let rt: PlannedRoadType = if dc.street_mode == .HierarchicalGridV1 { hgrid_road_type(dc, cx, cz) } else { .None }
+                        if rt == .Primary {
+                            col = 0x5254_58FFu32
+                        } else if rt == .Secondary {
+                            col = 0x7678_7CFFu32
+                        } else {
+                            let v: u32 = (110.0f32 + cf * 105.0f32).to_u32()
+                            col = (v << 24u32) | (v << 16u32) | ((v + 6u32) << 8u32) | 0xFFu32
+                        }
+                    } else if in_sp {
+                        col = 0x3568_3CFFu32
+                    }
+                } else if g.tab == 1u8 || g.tab == 2u8 {
+                    if is_c {
+                        let rt: PlannedRoadType = if dc.street_mode == .HierarchicalGridV1 { hgrid_road_type(dc, cx, cz) } else { .None }
+                        if rt == .Primary {
+                            col = 0x4A4A_4EFFu32
+                        } else if rt != .None {
+                            col = 0x6666_6AFFu32
+                        } else {
+                            let br: QualityRng = building_rng(dc.seed, cx, cz)
+                            if qrng_next_f32(mut br) < dc.profile.building_chance {
+                                let shade: u32 = (130i32 + clamp_i32(dc.profile.building_maxfloors * 5i32, 0i32, 100i32)).to_u32()
+                                col = (shade << 24u32) | ((shade - 10u32) << 16u32) | ((shade - 20u32) << 8u32) | 0xFFu32
+                            } else {
+                                col = 0x4C7A_44FFu32
+                            }
+                        }
+                    }
+                    if g.tab == 2u8 {
+                        let da: DamageArea = compute_damage_area(mut dc, assets, cx, cz, false)
+                        if !da.explosions.is_empty() {
+                            col = 0xD953_4FFFu32
+                        } else if is_c && dc.profile.ruin_chance > 0.3f32 {
+                            col = 0xA87C_4FFFu32
+                        }
+                    }
+                } else if g.tab == 3u8 {
+                    if is_c { col = 0x5C5C_60FFu32 }
+                    let ri: RailChunkInfo = get_rail_info(mut dc, assets, cx, cz)
+                    if rail_is_station(ri.kind) { col = 0xF2CF_76FFu32 }
+                    else if ri.kind != .None { col = 0xC94A_4AFFu32 }
+                    let hw: HighwayInfo = get_highway_info(mut dc, assets, cx, cz)
+                    if highway_any(hw) { col = 0x6BD5_86FFu32 }
+                    if has_horiz_monorail(mut dc, assets, cx, cz) || has_vert_monorail(mut dc, assets, cx, cz) {
+                        col = 0x7AD7_F0FFu32
+                    }
+                }
+            }
+            g.preview_rgba[(z * n + x).to_u64()] = col
+            x += 1i32
+        }
+        z += 1i32
+    }
+}
+
+priv fn g_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    if sr.w <= 0.0f32 || sr.h <= 0.0f32 || (rgba & 0xFFu32) == 0u32 { return }
+    marrow.Ui.surface(sr, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: rgba, rgba1: rgba,
+        radius_px: 0u8, border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16), aux: (0u8, 0u8, 0u8, 0u8), flags: 0u8,
+    })
+}
+
+priv fn g_frame(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    g_fill(marrow.rect(sr.x, sr.y, sr.w, 1.0f32), rgba)
+    g_fill(marrow.rect(sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32), rgba)
+    g_fill(marrow.rect(sr.x, sr.y, 1.0f32, sr.h), rgba)
+    g_fill(marrow.rect(sr.x + sr.w - 1.0f32, sr.y, 1.0f32, sr.h), rgba)
+}
+
+priv fn g_lbl(id: str, txt: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    kit_vanilla.mc_label_styled_sdk(id, txt, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), 1.0f32, rgba, true)
+}
+
+priv fn g_clip_text(txt: str, max_w: f32) -> str needs { marrow.Ui } {
+    if marrow.Ui.measure_text(txt, 0u8, 1.0f32, 0u8) <= max_w { return txt.clone() }
+    let n: u64 = txt.len()
+    while n > 3u64 {
+        n -= 1u64
+        if txt.is_char_boundary(n) {
+            let cand: str = "${txt[0u64..n]}..."
+            if marrow.Ui.measure_text(cand, 0u8, 1.0f32, 0u8) <= max_w { return cand }
+        }
+    }
+    "..."
+}
+
+priv fn g_apply_key(mut g: GuiState, key: str, val: str) {
+    if !g.is_custom {
+        // Auto-fork into `customized` when clicking a control on a preset? No, match upstream: prompt Customize (or allow click to fork cleanly!).
+        g.draft.name = "customized"
+        g.draft.is_public = false
+        g.selected = "customized"
+        g.is_custom = true
+    }
+    let err: str = profile_set_str(mut g.draft, key, val)
+    if err.is_empty() {
+        g.status = "Updated $key"
+        g.status_err = false
+        g.preview_dirty = true
+    } else {
+        g.status = move err
+        g.status_err = true
+    }
+}
+
+priv fn g_bool_row(th: kit_vanilla.VanillaTheme, mut g: GuiState, x: f32, y: f32, w: f32, label: str, key: str) needs { marrow.Ui } {
+    let cur: bool = profile_get_str(g.draft, key) == "true"
+    g_lbl("lc.l.$key", label, x, y + 4.0f32, COL_INK2)
+    let txt: str = if cur { "ON" } else { "OFF" }
+    let en: bool = !g.selected.is_empty()
+    if kit_vanilla.mc_button_sdk(th, "lc.b.$key", txt, en, marrow.rect(x + w - 44.0f32, y, 44.0f32, 16.0f32)) {
+        g_apply_key(mut g, key, if cur { "false" } else { "true" })
+    }
+    if cur && en {
+        g_fill(marrow.rect(x + w - 42.0f32, y + 14.0f32, 40.0f32, 1.0f32), COL_OK)
+    }
+}
+
+priv fn g_step_row(th: kit_vanilla.VanillaTheme, mut g: GuiState, x: f32, y: f32, w: f32, label: str, key: str, step: f64, is_int: bool) needs { marrow.Ui } {
+    let cur_s: str = profile_get_str(g.draft, key)
+    let en: bool = !g.selected.is_empty()
+    g_lbl("lc.l.$key", label, x, y + 4.0f32, COL_INK2)
+    let bx: f32 = x + w - 92.0f32
+    if kit_vanilla.mc_button_sdk(th, "lc.m.$key", "-", en, marrow.rect(bx, y, 16.0f32, 16.0f32)) {
+        if is_int {
+            let v: i64 = try { std.num.parse_i64(cur_s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            g_apply_key(mut g, key, "${v - step.to_i64()}")
+        } else {
+            let v: f64 = try { std.num.parse_f64(cur_s)? } catch { std.Malformed { .. } => 0.0f64 }
+            g_apply_key(mut g, key, fmt_f64(v - step))
+        }
+    }
+    let vr: marrow.Rect = marrow.rect(bx + 18.0f32, y, 56.0f32, 16.0f32)
+    g_fill(vr, COL_WELL)
+    g_frame(vr, COL_OUTLINE)
+    let disp: str = g_clip_text(cur_s, 50.0f32)
+    let tw: f32 = marrow.Ui.measure_text(disp, 0u8, 1.0f32, 0u8)
+    g_lbl("lc.v.$key", disp, vr.x + (vr.w - tw) * 0.5f32, y + 4.0f32, if g.is_custom { COL_INK } else { COL_INK2 })
+    if kit_vanilla.mc_button_sdk(th, "lc.p.$key", "+", en, marrow.rect(bx + 76.0f32, y, 16.0f32, 16.0f32)) {
+        if is_int {
+            let v: i64 = try { std.num.parse_i64(cur_s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            g_apply_key(mut g, key, "${v + step.to_i64()}")
+        } else {
+            let v: f64 = try { std.num.parse_f64(cur_s)? } catch { std.Malformed { .. } => 0.0f64 }
+            g_apply_key(mut g, key, fmt_f64(v + step))
+        }
+    }
+}
+
+/// Renders `GuiLCConfig` when open and handles all button/list/tab/text-edit interactions.
+pub fn gui_render(mut g: GuiState, profiles: ProfileRegistry, assets: AssetRegistry) needs { marrow.Ui, marrow.Input } {
+    let (vw, vh) = marrow.Ui.viewport()
+    if vw < 200.0f32 || vh < 160.0f32 { return }
+    if g.preview_dirty {
+        gui_rebuild_preview(mut g, profiles, assets)
+    }
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    g_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), COL_BACKDROP)
+
+    let pw: f32 = clamp_f32(vw - 24.0f32, 420.0f32, 580.0f32)
+    let ph: f32 = clamp_f32(vh - 20.0f32, 260.0f32, 324.0f32)
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "lc.panel", "Lost City Configuration", marrow.rect(px, py, pw, ph))
+
+    let (mx, my) = marrow.Input.mouse_pos()
+    let scroll: f32 = marrow.Input.scroll_delta()
+
+    // --- Left column: Profile selector well + thumbnail icon ---
+    let lx: f32 = px + 8.0f32
+    let lw: f32 = 122.0f32
+    let top_y: f32 = py + 22.0f32
+    g_lbl("lc.prof.hdr", "Profiles", lx, top_y, COL_INK)
+    let list_h: f32 = ph - 126.0f32
+    let list_r: marrow.Rect = marrow.rect(lx, top_y + 12.0f32, lw, list_h)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "lc.prof.well", list_r)
+
+    let names: Vec<str> = Vec.new<str>()
+    names.push("") // Disabled
+    let pub_n: Vec<str> = profiles_public_names(profiles)
+    let i: u64 = 0u64
+    while i < pub_n.len() {
+        names.push(pub_n[i].clone())
+        i += 1u64
+    }
+    if g.is_custom && !names.contains("customized") { names.push("customized") }
+
+    let row_h: f32 = 13.0f32
+    let vis: i32 = max_i32(1i32, (inner.h / row_h).to_i32())
+    let max_sc: i32 = max_i32(0i32, names.len().to_i32() - vis)
+    if mx >= list_r.x && mx < list_r.x + list_r.w && my >= list_r.y && my < list_r.y + list_r.h && scroll != 0.0f32 {
+        g.prof_scroll = clamp_i32(g.prof_scroll - (if scroll > 0.0f32 { 1i32 } else { -1i32 }), 0i32, max_sc)
+    }
+    g.prof_scroll = clamp_i32(g.prof_scroll, 0i32, max_sc)
+
+    marrow.Ui.push_clip(inner)
+    let ri: i32 = 0i32
+    while ri < vis && (g.prof_scroll + ri).to_u64() < names.len() {
+        let nm: str = names[(g.prof_scroll + ri).to_u64()].clone()
+        let label: str = if nm.is_empty() { "Disabled" } else { nm.clone() }
+        let rr: marrow.Rect = marrow.rect(inner.x, inner.y + ri.to_f32() * row_h, inner.w - (if max_sc > 0i32 { 5.0f32 } else { 0.0f32 }), row_h)
+        let sel: bool = g.selected == nm
+        let it: marrow.Interaction = marrow.Ui.sense("lc.pr.$label", .Button, label, rr)
+        if sel {
+            g_fill(rr, COL_ROW_SEL)
+            g_fill(marrow.rect(rr.x, rr.y, 2.0f32, rr.h), COL_OK)
+        } else if it.hovered {
+            g_fill(rr, COL_ROW_HOV)
+        }
+        g_lbl("lc.prt.$label", g_clip_text(label, rr.w - 8.0f32), rr.x + 5.0f32, rr.y + 2.0f32, if sel { COL_INK } else { COL_INK2 })
+        if it.clicked {
+            if nm.is_empty() {
+                g.selected = ""
+                g.is_custom = false
+            } else if nm == "customized" {
+                g.selected = "customized"
+                g.is_custom = true
+            } else if profiles_get(profiles, nm) is .Some(np) {
+                g.selected = nm.clone()
+                g.draft = move np
+                g.is_custom = false
+            }
+            g.status = ""
+            g.status_err = false
+            g.preview_dirty = true
+        }
+        ri += 1i32
+    }
+    if max_sc > 0i32 {
+        let sb_h: f32 = max_i32(10i32, (inner.h * vis.to_f32() / names.len().to_f32()).to_i32()).to_f32()
+        let sb_y: f32 = inner.y + (inner.h - sb_h) * (g.prof_scroll.to_f32() / max_sc.to_f32())
+        g_fill(marrow.rect(inner.x + inner.w - 4.0f32, inner.y, 4.0f32, inner.h), 0x0A0A_0AFFu32)
+        g_fill(marrow.rect(inner.x + inner.w - 4.0f32, sb_y, 4.0f32, sb_h), 0x6E6E_6EFFu32)
+    }
+    marrow.Ui.pop_clip()
+
+    // Profile thumbnail icon (56x56) + WorldStyle / Customize buttons beside it.
+    let iy: f32 = list_r.y + list_r.h + 6.0f32
+    let icon_r: marrow.Rect = marrow.rect(lx, iy, 56.0f32, 56.0f32)
+    g_fill(icon_r, COL_WELL)
+    g_frame(icon_r, COL_OUTLINE)
+    if !g.selected.is_empty() {
+        let ic_rel: str = if g.draft.icon_file.is_empty() { "textures/gui/icon_default.png" } else { g.draft.icon_file.clone() }
+        let ic_path: str = "assets/lostcities/$ic_rel"
+        let ok: bool = marrow.Ui.sprite(prim.id_hash_full(ic_path), marrow.rect(0.0f32, 0.0f32, 128.0f32, 128.0f32), marrow.rect(icon_r.x + 1.0f32, icon_r.y + 1.0f32, 54.0f32, 54.0f32), 0xFFFF_FFFFu32)
+        if !ok {
+            g_lbl("lc.ic.fb", "LC", icon_r.x + 21.0f32, icon_r.y + 24.0f32, COL_INK3)
+        }
+    } else {
+        g_lbl("lc.ic.off", "OFF", icon_r.x + 18.0f32, icon_r.y + 24.0f32, COL_INK3)
+    }
+    let bx_r: f32 = lx + 60.0f32
+    let bw_r: f32 = lw - 60.0f32
+    if kit_vanilla.mc_button_sdk(th, "lc.btn.cust", "Custom", !g.selected.is_empty() && !g.is_custom, marrow.rect(bx_r, iy, bw_r, 17.0f32)) {
+        g.draft.name = "customized"
+        g.draft.is_public = false
+        g.selected = "customized"
+        g.is_custom = true
+        g.status = "Created customized copy"
+        g.status_err = false
+    }
+    if kit_vanilla.mc_button_sdk(th, "lc.btn.reset", "Reset", !g.selected.is_empty(), marrow.rect(bx_r, iy + 19.0f32, bw_r, 17.0f32)) {
+        let base_p: LostCityProfile = profiles_get(profiles, if g.is_custom { "default" } else { g.selected }) ?? profile_default("default", true)
+        g.draft = move base_p
+        g.selected = g.draft.name.clone()
+        g.is_custom = false
+        g.status = "Reset to ${g.selected}"
+        g.status_err = false
+        g.preview_dirty = true
+    }
+    let ws_lbl: str = if g.draft.world_style == "standard_everywhere" { "WS: All" } else { "WS: Std" }
+    if kit_vanilla.mc_button_sdk(th, "lc.btn.ws", ws_lbl, !g.selected.is_empty(), marrow.rect(bx_r, iy + 38.0f32, bw_r, 18.0f32)) {
+        let next_ws: str = if g.draft.world_style == "standard" { "standard_everywhere" } else { "standard" }
+        g_apply_key(mut g, "lostcity.worldStyle", next_ws)
+    }
+
+    // --- Right column: Live 2D preview map (hidden on `All` tab to give full width) ---
+    let show_prev: bool = g.tab != 5u8
+    let prev_px: f32 = 3.0f32
+    let prev_sz: f32 = PREVIEW_N.to_f32() * prev_px // 108px
+    let rx: f32 = px + pw - prev_sz - 14.0f32
+    let cx_x: f32 = lx + lw + 8.0f32
+    let cw: f32 = if show_prev { rx - cx_x - 8.0f32 } else { px + pw - cx_x - 8.0f32 }
+
+    // --- 6 beveled stone category tabs ---
+    let tab_names: [str; 6] = ["Cities", "Buildings", "Damage", "Transport", "Various", "All"]
+    let tab_total_w: f32 = px + pw - cx_x - 8.0f32
+    let tw_each: f32 = kit_vanilla.snap_px((tab_total_w - 10.0f32) / 6.0f32)
+    let ti: u64 = 0u64
+    while ti < 6u64 {
+        let tr: marrow.Rect = marrow.rect(cx_x + ti.to_f32() * (tw_each + 2.0f32), top_y, tw_each, 16.0f32)
+        let act: bool = g.tab == ti.to_u8()
+        if kit_vanilla.mc_button_sdk(th, "lc.tab.$ti", tab_names[ti], true, tr) {
+            g.tab = ti.to_u8()
+            g.preview_dirty = true
+        }
+        if act {
+            g_frame(tr, COL_TAB_HI)
+        }
+        ti += 1u64
+    }
+
+    // --- Center pane: active tab controls ---
+    let cy: f32 = top_y + 22.0f32
+    let step_y: f32 = 19.0f32
+    if g.tab == 0u8 {
+        let desc: str = if g.selected.is_empty() { "City generation disabled in Overworld." }
+            else if g.draft.description.is_empty() { "Standard Lost Cities world generation." }
+            else { g.draft.description.clone() }
+        g_lbl("lc.desc", g_clip_text(desc, cw), cx_x, cy, COL_AQUA)
+        let y: f32 = cy + 14.0f32
+        g_step_row(th, mut g, cx_x, y, cw, "City chance", "cities.cityChance", 0.01f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y, cw, "Threshold", "cities.cityThreshold", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y * 2.0f32, cw, "Min radius", "cities.cityMinRadius", 10.0f64, true)
+        g_step_row(th, mut g, cx_x, y + step_y * 3.0f32, cw, "Max radius", "cities.cityMaxRadius", 16.0f64, true)
+        g_step_row(th, mut g, cx_x, y + step_y * 4.0f32, cw, "Perlin scale", "cities.cityPerlinScale", 1.0f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y * 5.0f32, cw, "Park chance", "lostcity.parkChance", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y * 6.0f32, cw, "Open lot park", "lostcity.openLotParkChance", 0.1f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y * 7.0f32, cw, "Fountains", "lostcity.fountainChance", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, y + step_y * 8.0f32, cw, "Ground level", "lostcity.groundLevel", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, y + step_y * 9.0f32, cw, "Sea level", "lostcity.seaLevel", 1.0f64, true)
+    } else if g.tab == 1u8 {
+        g_step_row(th, mut g, cx_x, cy, cw, "Building chance", "lostcity.buildingChance", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y, cw, "Min floors", "lostcity.buildingMinFloors", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 2.0f32, cw, "Max floors", "lostcity.buildingMaxFloors", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 3.0f32, cw, "Min fl. chance", "lostcity.buildingMinFloorsChance", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 4.0f32, cw, "Max fl. chance", "lostcity.buildingMaxFloorsChance", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 5.0f32, cw, "Min cellars", "lostcity.buildingMinCellars", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 6.0f32, cw, "Max cellars", "lostcity.buildingMaxCellars", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 7.0f32, cw, "Doorways", "lostcity.buildingDoorwayChance", 0.1f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 8.0f32, cw, "Fronts", "lostcity.buildingFrontChance", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 9.0f32, cw, "Scattered mult", "lostcity.scatteredChanceMultiplier", 0.1f64, false)
+    } else if g.tab == 2u8 {
+        g_bool_row(th, mut g, cx_x, cy, cw, "Rubble layer", "lostcity.rubbleLayer")
+        g_step_row(th, mut g, cx_x, cy + step_y, cw, "Ruin chance", "lostcity.ruinChance", 0.05f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 2.0f32, cw, "Ruin min %", "lostcity.ruinMinlevelPercent", 0.1f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 3.0f32, cw, "Ruin max %", "lostcity.ruinMaxlevelPercent", 0.1f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 4.0f32, cw, "Explosion %", "explosions.explosionChance", 0.002f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 5.0f32, cw, "Expl. min rad", "explosions.explosionMinRadius", 5.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 6.0f32, cw, "Expl. max rad", "explosions.explosionMaxRadius", 5.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 7.0f32, cw, "Mini expl. %", "explosions.miniExplosionChance", 0.01f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 8.0f32, cw, "Mini min rad", "explosions.miniExplosionMinRadius", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 9.0f32, cw, "Mini max rad", "explosions.miniExplosionMaxRadius", 1.0f64, true)
+    } else if g.tab == 3u8 {
+        g_step_row(th, mut g, cx_x, cy, cw, "HW dist mask", "lostcity.highwayDistanceMask", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y, cw, "HW 1st perlin", "lostcity.highwayMainPerlinScale", 5.0f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 2.0f32, cw, "HW 2nd perlin", "lostcity.highwaySecondaryPerlinScale", 2.0f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 3.0f32, cw, "HW factor", "lostcity.highwayPerlinFactor", 0.2f64, false)
+        g_bool_row(th, mut g, cx_x, cy + step_y * 4.0f32, cw, "HW supports", "lostcity.highwaySupports")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 5.0f32, cw, "Railways", "lostcity.railwaysEnabled")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 6.0f32, cw, "Rail stations", "lostcity.railwayStationsEnabled")
+        g_step_row(th, mut g, cx_x, cy + step_y * 7.0f32, cw, "Rail offset", "lostcity.railwayLevelOffset", 1.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 8.0f32, cw, "Rail N-S gap", "lostcity.railwaySpacingNorthSouth", 2.0f64, true)
+        g_step_row(th, mut g, cx_x, cy + step_y * 9.0f32, cw, "Rail E-W gap", "lostcity.railwaySpacingEastWest", 2.0f64, true)
+    } else if g.tab == 4u8 {
+        g_bool_row(th, mut g, cx_x, cy, cw, "Spawners", "lostcity.generateSpawners")
+        g_bool_row(th, mut g, cx_x, cy + step_y, cw, "Lighting", "lostcity.generateLighting")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 2.0f32, cw, "Loot chests", "lostcity.generateLoot")
+        g_step_row(th, mut g, cx_x, cy + step_y * 3.0f32, cw, "Vine chance", "lostcity.vineChance", 0.01f64, false)
+        g_step_row(th, mut g, cx_x, cy + step_y * 4.0f32, cw, "Leaf chance", "lostcity.randomLeafBlockChance", 0.02f64, false)
+        g_bool_row(th, mut g, cx_x, cy + step_y * 5.0f32, cw, "Avoid water", "lostcity.avoidWater")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 6.0f32, cw, "Avoid foliage", "lostcity.avoidFoliage")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 7.0f32, cw, "Nether cities", "lostcity.generateNether")
+        g_bool_row(th, mut g, cx_x, cy + step_y * 8.0f32, cw, "Edit mode", "lostcity.editMode")
+        g_step_row(th, mut g, cx_x, cy + step_y * 9.0f32, cw, "Corridors", "lostcity.corridorChance", 0.1f64, false)
+    } else {
+        // Searchable 163-key `All` page in one recessed well.
+        let sr: marrow.InputResult = marrow.Ui.text_edit("lc.all.search", g.search, "Filter 163 options...", 64u32, marrow.rect(cx_x, cy, cw, 16.0f32), 0u8)
+        if sr.changed {
+            g.search = sr.value
+            g.all_scroll = 0i32
+        }
+        let q: str = ascii_lower(g.search.trim())
+        let matches: Vec<u64> = Vec.new<u64>()
+        let ki: u64 = 0u64
+        while ki < PROFILE_KEY_COUNT {
+            let info: ProfileKeyInfo = profile_key_info(ki)
+            if q.is_empty() || ascii_lower(info.key).contains(q) {
+                matches.push(ki)
+            }
+            ki += 1u64
+        }
+        let aw_r: marrow.Rect = marrow.rect(cx_x, cy + 20.0f32, cw, ph - 118.0f32)
+        let ai: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "lc.all.well", aw_r)
+        let arh: f32 = 14.0f32
+        let avis: i32 = max_i32(1i32, (ai.h / arh).to_i32())
+        let amax: i32 = max_i32(0i32, matches.len().to_i32() - avis)
+        if mx >= aw_r.x && mx < aw_r.x + aw_r.w && my >= aw_r.y && my < aw_r.y + aw_r.h && scroll != 0.0f32 {
+            g.all_scroll = clamp_i32(g.all_scroll - (if scroll > 0.0f32 { 3i32 } else { -3i32 }), 0i32, amax)
+        }
+        g.all_scroll = clamp_i32(g.all_scroll, 0i32, amax)
+        marrow.Ui.push_clip(ai)
+        let rj: i32 = 0i32
+        while rj < avis && (g.all_scroll + rj).to_u64() < matches.len() {
+            let info: ProfileKeyInfo = profile_key_info(matches[(g.all_scroll + rj).to_u64()])
+            let rr: marrow.Rect = marrow.rect(ai.x, ai.y + rj.to_f32() * arh, ai.w - 6.0f32, arh)
+            let val_s: str = profile_get_str(g.draft, info.key)
+            let sel: bool = g.edit_key == info.key
+            let it: marrow.Interaction = marrow.Ui.sense("lc.ak.${info.key}", .Button, info.key, rr)
+            if sel { g_fill(rr, COL_ROW_SEL) } else if it.hovered { g_fill(rr, COL_ROW_HOV) }
+            g_lbl("lc.akl.$rj", g_clip_text(info.key, rr.w * 0.62f32), rr.x + 4.0f32, rr.y + 3.0f32, COL_INK2)
+            g_lbl("lc.akv.$rj", g_clip_text(val_s, rr.w * 0.34f32), rr.x + rr.w * 0.65f32, rr.y + 3.0f32, if info.kind == PK_BOOL && val_s == "true" { COL_OK } else { COL_INK })
+            if it.clicked {
+                if info.kind == PK_BOOL {
+                    g_apply_key(mut g, info.key, if val_s == "true" { "false" } else { "true" })
+                } else {
+                    g.edit_key = info.key.clone()
+                    g.edit_buf = move val_s
+                }
+            }
+            rj += 1i32
+        }
+        if amax > 0i32 {
+            let sb_h: f32 = max_i32(10i32, (ai.h * avis.to_f32() / matches.len().to_f32()).to_i32()).to_f32()
+            let sb_y: f32 = ai.y + (ai.h - sb_h) * (g.all_scroll.to_f32() / amax.to_f32())
+            g_fill(marrow.rect(ai.x + ai.w - 4.0f32, ai.y, 4.0f32, ai.h), 0x0A0A_0AFFu32)
+            g_fill(marrow.rect(ai.x + ai.w - 4.0f32, sb_y, 4.0f32, sb_h), 0x6E6E_6EFFu32)
+        }
+        marrow.Ui.pop_clip()
+        if !g.edit_key.is_empty() {
+            let ey: f32 = aw_r.y + aw_r.h + 4.0f32
+            let er: marrow.InputResult = marrow.Ui.text_edit("lc.all.val", g.edit_buf, g.edit_key, 256u32, marrow.rect(cx_x, ey, cw - 52.0f32, 16.0f32), 0u8)
+            if er.changed { g.edit_buf = er.value }
+            let apply_btn: bool = kit_vanilla.mc_button_sdk(th, "lc.all.set", "Set", true, marrow.rect(cx_x + cw - 48.0f32, ey, 48.0f32, 16.0f32))
+            if apply_btn || er.submitted {
+                let ek: str = g.edit_key.clone()
+                let eb: str = g.edit_buf.clone()
+                g_apply_key(mut g, ek, eb)
+            }
+        }
+    }
+
+    // --- Live 2D preview map ---
+    if show_prev {
+        g_lbl("lc.pv.hdr", "Preview", rx, cy + 2.0f32, COL_INK)
+        if kit_vanilla.mc_button_sdk(th, "lc.pv.rnd", "Rnd", true, marrow.rect(rx + prev_sz - 28.0f32, cy - 1.0f32, 34.0f32, 15.0f32)) {
+            g.preview_seed = mix64(g.preview_seed ^ 0x9E37_79B9_7F4A_7C15u64)
+            g.preview_dirty = true
+        }
+        let pr: marrow.Rect = marrow.rect(rx, cy + 16.0f32, prev_sz + 4.0f32, prev_sz + 4.0f32)
+        let pi: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "lc.pv.well", pr)
+        let pox: f32 = kit_vanilla.snap_px(pi.x + (pi.w - prev_sz) * 0.5f32)
+        let poy: f32 = kit_vanilla.snap_px(pi.y + (pi.h - prev_sz) * 0.5f32)
+        let pz: i32 = 0i32
+        while pz < PREVIEW_N {
+            let pxx: i32 = 0i32
+            while pxx < PREVIEW_N {
+                let col: u32 = g.preview_rgba[(pz * PREVIEW_N + pxx).to_u64()]
+                // Coalesce horizontal runs of the same color for tiny quad count.
+                let end: i32 = pxx + 1i32
+                while end < PREVIEW_N && g.preview_rgba[(pz * PREVIEW_N + end).to_u64()] == col {
+                    end += 1i32
+                }
+                g_fill(marrow.rect(pox + pxx.to_f32() * prev_px, poy + pz.to_f32() * prev_px, (end - pxx).to_f32() * prev_px, prev_px), col)
+                pxx = end
+            }
+            pz += 1i32
+        }
+        let ly: f32 = pr.y + pr.h + 5.0f32
+        let leg: str = if g.tab == 3u8 { "HW · Rail · Station" }
+            else if g.tab == 2u8 { "Blast · Ruin · City" }
+            else if g.tab == 1u8 { "Bldg · Road · Park" }
+            else { "36x36 chunks" }
+        g_lbl("lc.pv.leg", g_clip_text(leg, prev_sz + 6.0f32), rx, ly, COL_INK3)
+        let mode_s: str = "Mode: ${landscape_name(g.draft.landscape_type)}"
+        g_lbl("lc.pv.mode", g_clip_text(mode_s, prev_sz + 6.0f32), rx, ly + 12.0f32, COL_INK2)
+        if !g.draft.warning.is_empty() && !g.selected.is_empty() {
+            let ws_txt: str = g.draft.warning.clone()
+            let max_ww: f32 = prev_sz + 6.0f32
+            let words: Vec<str> = ws_txt.split(" ")
+            let line: str = ""
+            let ln_i: i32 = 0i32
+            let wi: u64 = 0u64
+            while wi < words.len() && ln_i < 3i32 {
+                let w_cur: str = words[wi].clone()
+                let cand: str = if line.is_empty() { w_cur.clone() } else { "$line $w_cur" }
+                if marrow.Ui.measure_text(cand, 0u8, 1.0f32, 0u8) <= max_ww {
+                    line = move cand
+                } else {
+                    if !line.is_empty() {
+                        g_lbl("lc.pv.w$ln_i", line, rx, ly + 24.0f32 + ln_i.to_f32() * 10.0f32, COL_WARN)
+                        ln_i += 1i32
+                    }
+                    line = move w_cur
+                }
+                wi += 1u64
+            }
+            if !line.is_empty() && ln_i < 3i32 {
+                g_lbl("lc.pv.w$ln_i", g_clip_text(line, max_ww), rx, ly + 24.0f32 + ln_i.to_f32() * 10.0f32, COL_WARN)
+            }
+        }
+    }
+
+    // --- Footer: status + Done / Cancel ---
+    let fy: f32 = py + ph - 26.0f32
+    if !g.status.is_empty() {
+        g_lbl("lc.status", g_clip_text(g.status, pw - 210.0f32), lx, fy + 5.0f32, if g.status_err { COL_ERR } else { COL_OK })
+    } else {
+        let cur_lbl: str = if g.selected.is_empty() { "Active: Disabled" } else { "Active: ${g.selected}" }
+        g_lbl("lc.status", cur_lbl, lx, fy + 5.0f32, COL_INK3)
+    }
+    if kit_vanilla.mc_button_sdk(th, "lc.btn.done", "Done", true, marrow.rect(px + pw - 196.0f32, fy, 90.0f32, 18.0f32)) {
+        g.action = 1u8
+    }
+    if kit_vanilla.mc_button_sdk(th, "lc.btn.cancel", "Cancel", true, marrow.rect(px + pw - 98.0f32, fy, 90.0f32, 18.0f32)) {
+        g.action = 2u8
+    }
+}

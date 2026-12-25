@@ -1,0 +1,13 @@
+{
+  "generator.lostcities": "Lost Cities",
+  "generator.lc_cavern": "Lost Cavern",
+  "lostcities.config.title": "Lost City Configuration",
+  "lostcities.config.button": "Cities",
+  "lostcities.config.profile": "Profile",
+  "lostcities.config.disabled": "Disabled",
+  "lostcities.config.customize": "Customize",
+  "lostcities.config.reset": "Reset",
+  "lostcities.config.done": "Done",
+  "lostcities.config.cancel": "Cancel",
+  "lostcities.config.rnd": "Rnd"
+}

@@ -1,0 +1,1910 @@
+namespace lostcities
+
+// All 13 data-driven Lost Cities AssetRegistries (variants, palettes, parts,
+// buildings, multibuildings, styles, citystyles, worldstyles, conditions,
+// scattered, stuff, predefinedcities, predefinedspheres), JSON decoders,
+// CityStyle inheritance, ConditionTest evaluation, and stacked datapack loader.
+
+/// Weighted block entry inside a `VariantAsset` or `PaletteEntry`.
+pub struct WeightedBlock {
+    /// Weight count (fills a 128-slot `CompiledPalette` bucket in order).
+    pub weight: i32
+    /// Blockstate string (for example `"minecraft:stone_bricks"` or `"minecraft:chest[facing=north]"`).
+    pub block: str
+}
+
+/// Named weighted block list (`data/<ns>/lostcities/variants/*.json`).
+pub struct VariantAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Weighted block entries.
+    pub blocks: Vec<WeightedBlock>
+}
+
+/// Special metadata attached to a palette character (`torch`, `loot`, `mob`, `tag`).
+pub struct PaletteInfo {
+    /// True when this symbol is a lighting torch (omitted if `!generate_lighting`).
+    pub is_torch: bool
+    /// Loot condition asset name (empty if none).
+    pub loot: str
+    /// Spawner mob condition asset name (empty if none).
+    pub mob: str
+    /// Pre-encoded uncompressed named-root binary NBT for `tag` (empty if none).
+    pub nbt: Vec<u8>
+}
+
+/// Clones a `PaletteInfo`.
+pub fn palette_info_clone(p: PaletteInfo) -> PaletteInfo {
+    let nbt: Vec<u8> = Vec.with_capacity<u8>(p.nbt.len())
+    let i: u64 = 0u64
+    while i < p.nbt.len() {
+        nbt.push(p.nbt[i])
+        i += 1u64
+    }
+    PaletteInfo { is_torch: p.is_torch, loot: p.loot.clone(), mob: p.mob.clone(), nbt: move nbt }
+}
+
+/// Returns `true` when `p` carries any special behavior.
+@budget(max_heap_allocs: 0)
+pub fn palette_info_is_special(p: PaletteInfo) -> bool {
+    p.is_torch || !p.loot.is_empty() || !p.mob.is_empty() || !p.nbt.is_empty()
+}
+
+/// One symbol definition inside a `PaletteAsset`.
+pub struct PaletteEntry {
+    /// ASCII character code (`0..128`).
+    pub ch: u8
+    /// Single blockstate string (when non-empty and `blocks` empty).
+    pub block: str
+    /// Inline weighted block list.
+    pub blocks: Vec<WeightedBlock>
+    /// Referenced `VariantAsset` name (empty if none).
+    pub variant: str
+    /// Alias target character (`0` if not a `frompalette` reference).
+    pub from_char: u8
+    /// Replacement blockstate when damaged by an explosion (empty if none).
+    pub damaged: str
+    /// Optional special metadata.
+    pub info: PaletteInfo
+}
+
+/// Named or inline palette (`data/<ns>/lostcities/palettes/*.json`).
+pub struct PaletteAsset {
+    /// Canonical `ns:name` ID (or `"__local__..."`).
+    pub id: str
+    /// Symbol entries in definition order.
+    pub entries: Vec<PaletteEntry>
+}
+
+/// Metadata entry attached to a `BuildingPart`.
+pub struct PartMeta {
+    /// Metadata key (for example `"nowater"`, `"forcedair"`, `"dontconnect"`, `"z1"`, `"z2"`, `"support"`).
+    pub key: str
+    /// Optional boolean value.
+    pub b: Option<bool>
+    /// Optional integer value.
+    pub i: Option<i32>
+    /// Optional float value.
+    pub f: Option<f32>
+    /// Optional ASCII character value (`0` if absent).
+    pub ch: u8
+    /// Optional string value.
+    pub s: str
+}
+
+/// 3D template part (`data/<ns>/lostcities/parts/*.json`), stored in flat vertical-slice layout.
+pub struct BuildingPart {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Short name (without `"lostcities:"` prefix).
+    pub short_name: str
+    /// Width along X (`1..=16`).
+    pub x_size: i32
+    /// Depth along Z (`1..=16`).
+    pub z_size: i32
+    /// Height in slices (Y).
+    pub y_size: i32
+    /// Flat ASCII bytes indexed by `(z * x_size + x) * y_size + y`.
+    pub vdata: Vec<u8>
+    /// Per-column non-empty flag indexed by `z * x_size + x` (`1` if any char != `' '`).
+    pub col_used: Vec<u8>
+    /// Optional inline local palette index in `AssetRegistry.palettes` (`NONE_U32` if none).
+    pub local_palette_idx: u32
+    /// Optional referenced palette name (`refpalette`).
+    pub ref_palette: str
+    /// Metadata key-value entries.
+    pub meta: Vec<PartMeta>
+    /// Cached `nowater` meta boolean.
+    pub meta_nowater: bool
+    /// Cached `forcedair` meta boolean.
+    pub meta_forcedair: bool
+    /// Cached `dontconnect` meta boolean.
+    pub meta_dontconnect: bool
+    /// Cached `support` meta char (`0` if absent).
+    pub meta_support: u8
+    /// Cached `z1` meta int (`-1` if absent).
+    pub meta_z1: i32
+    /// Cached `z2` meta int (`-1` if absent).
+    pub meta_z2: i32
+}
+
+/// Returns the palette character at `(x, y, z)` in `part` (`' '` if out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn part_char(part: BuildingPart, x: i32, y: i32, z: i32) -> u8 {
+    if x < 0i32 || z < 0i32 || y < 0i32 || x >= part.x_size || z >= part.z_size || y >= part.y_size {
+        return ' '
+    }
+    let idx: u64 = ((z * part.x_size + x) * part.y_size + y).to_u64()
+    part.vdata[idx]
+}
+
+/// Predicate matching upstream `ConditionTest`.
+pub struct ConditionTest {
+    /// Optional `top` requirement.
+    pub top: Option<bool>
+    /// Optional `ground` requirement.
+    pub ground: Option<bool>
+    /// Optional `cellar` requirement.
+    pub cellar: Option<bool>
+    /// Optional `isbuilding` requirement.
+    pub is_building: Option<bool>
+    /// Optional `issphere` requirement.
+    pub is_sphere: Option<bool>
+    /// Optional exact `floor` index.
+    pub floor: Option<i32>
+    /// Optional exact `chunkx`.
+    pub chunk_x: Option<i32>
+    /// Optional exact `chunkz`.
+    pub chunk_z: Option<i32>
+    /// Optional `belowpart` set.
+    pub below_part: Vec<str>
+    /// Optional `inpart` set.
+    pub in_part: Vec<str>
+    /// Optional `inbuilding` set.
+    pub in_building: Vec<str>
+    /// Optional `inbiome` set.
+    pub in_biome: Vec<str>
+    /// Whether `range` (`"min,max"`) is present.
+    pub has_range: bool
+    /// Inclusive lower floor bound for `range`.
+    pub range_min: i32
+    /// Inclusive upper floor bound for `range`.
+    pub range_max: i32
+}
+
+/// Evaluation context for `ConditionTest`.
+pub struct ConditionCtx {
+    /// Global floor level relative to `profile.groundlevel`.
+    pub level: i32
+    /// Local floor (`0` = ground floor, `< 0` = cellar, `== floors_above` = roof/top).
+    pub floor: i32
+    /// Number of cellar floors.
+    pub floors_below: i32
+    /// Number of floors above ground.
+    pub floors_above: i32
+    /// Current part short/full name.
+    pub part: str
+    /// Part below current floor.
+    pub below_part: str
+    /// Current building short/full name.
+    pub building: str
+    /// Biome ID string (for example `"minecraft:plains"`).
+    pub biome: str
+    /// Chunk X.
+    pub cx: i32
+    /// Chunk Z.
+    pub cz: i32
+    /// Whether this chunk is a building.
+    pub is_building: bool
+    /// Whether this position is inside a city sphere.
+    pub is_sphere: bool
+}
+
+priv fn str_set_matches_lc(set: Vec<str>, val: str) -> bool {
+    let sv: str = short_lc_id(val)
+    let i: u64 = 0u64
+    while i < set.len() {
+        if set[i] == val || short_lc_id(set[i]) == sv { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Evaluates `t` against `ctx` matching upstream `ConditionContext`.
+pub fn cond_matches(t: ConditionTest, ctx: ConditionCtx) -> bool {
+    if t.top is .Some(want) {
+        if (ctx.floor == ctx.floors_above) != want { return false }
+    }
+    if t.ground is .Some(want) {
+        if (ctx.floor == 0i32) != want { return false }
+    }
+    if t.cellar is .Some(want) {
+        if (ctx.floor < 0i32) != want { return false }
+    }
+    if t.is_building is .Some(want) {
+        if ctx.is_building != want { return false }
+    }
+    if t.is_sphere is .Some(want) {
+        if ctx.is_sphere != want { return false }
+    }
+    if t.floor is .Some(f) {
+        if ctx.floor != f { return false }
+    }
+    if t.chunk_x is .Some(x) {
+        if ctx.cx != x { return false }
+    }
+    if t.chunk_z is .Some(z) {
+        if ctx.cz != z { return false }
+    }
+    if t.has_range {
+        if ctx.floor < t.range_min || ctx.floor > t.range_max { return false }
+    }
+    if !t.below_part.is_empty() && !str_set_matches_lc(t.below_part, ctx.below_part) { return false }
+    if !t.in_part.is_empty() && !str_set_matches_lc(t.in_part, ctx.part) { return false }
+    if !t.in_building.is_empty() && !str_set_matches_lc(t.in_building, ctx.building) { return false }
+    if !t.in_biome.is_empty() {
+        let ok: bool = false
+        let i: u64 = 0u64
+        while i < t.in_biome.len() {
+            if t.in_biome[i] == ctx.biome { ok = true }
+            i += 1u64
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Conditional reference to a `BuildingPart` inside a `BuildingAsset`.
+pub struct PartRef {
+    /// Target part name.
+    pub part: str
+    /// Applicability predicate.
+    pub cond: ConditionTest
+}
+
+/// Building template (`data/<ns>/lostcities/buildings/*.json`).
+pub struct BuildingAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Short name.
+    pub short_name: str
+    /// Filler palette char (default `'#'`).
+    pub filler: u8
+    /// Rubble palette char (`0` if unset).
+    pub rubble: u8
+    /// Minimum floors (`-1` if unset).
+    pub min_floors: i32
+    /// Maximum floors (`-1` if unset).
+    pub max_floors: i32
+    /// Minimum cellars (`-1` if unset).
+    pub min_cellars: i32
+    /// Maximum cellars (`-1` if unset).
+    pub max_cellars: i32
+    /// Whether generated doors are allowed (default `true`).
+    pub allow_doors: bool
+    /// Whether cellar wall fillers are allowed (default `true`).
+    pub allow_fillers: bool
+    /// Whether building floor bounds override profile/citystyle bounds.
+    pub override_floors: bool
+    /// Chance (`0..1`) that this building prefers no adjacent buildings.
+    pub prefers_lonely: f32
+    /// Optional inline local palette index (`NONE_U32` if none).
+    pub local_palette_idx: u32
+    /// Optional referenced palette name.
+    pub ref_palette: str
+    /// Primary floor/roof part candidates.
+    pub parts: Vec<PartRef>
+    /// Secondary overlay part candidates (`parts2`).
+    pub parts2: Vec<PartRef>
+}
+
+/// Multi-chunk building footprint (`data/<ns>/lostcities/multibuildings/*.json`).
+pub struct MultiBuildingAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Width in chunks (X).
+    pub dim_x: i32
+    /// Depth in chunks (Z).
+    pub dim_z: i32
+    /// Flat building names indexed by `x * dim_z + z` (matching upstream `buildings.get(x).get(z)`).
+    pub grid: Vec<str>
+}
+
+/// Returns the building name at `(x, z)` in `mb`.
+pub fn multi_building_at(mb: MultiBuildingAsset, x: i32, z: i32) -> str {
+    if x < 0i32 || z < 0i32 || x >= mb.dim_x || z >= mb.dim_z { return "" }
+    let idx: u64 = (x * mb.dim_z + z).to_u64()
+    if idx >= mb.grid.len() { return "" }
+    mb.grid[idx].clone()
+}
+
+/// Weighted string selector entry.
+pub struct WeightedStr {
+    /// Selection weight.
+    pub factor: f32
+    /// Target asset name.
+    pub value: str
+}
+
+/// Style composed of ordered layers of weighted palette choices (`styles/*.json`).
+pub struct StyleAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Each inner list picks one palette to merge in order.
+    pub layers: Vec<Vec<WeightedStr>>
+}
+
+/// Conditional weighted value entry inside a `ConditionAsset`.
+pub struct ConditionValue {
+    /// Selection weight.
+    pub factor: f32
+    /// Output string (loot table ID or entity type ID).
+    pub value: str
+    /// Applicability predicate.
+    pub cond: ConditionTest
+}
+
+/// Condition table (`data/<ns>/lostcities/conditions/*.json`).
+pub struct ConditionAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Candidate weighted values.
+    pub values: Vec<ConditionValue>
+}
+
+/// Street part-name bundle matching upstream `StreetParts`.
+pub struct StreetParts {
+    /// Full plaza parts.
+    pub full: Vec<str>
+    /// Straight road parts.
+    pub straight: Vec<str>
+    /// Dead-end road parts.
+    pub end: Vec<str>
+    /// Corner bend parts.
+    pub bend: Vec<str>
+    /// T-junction parts.
+    pub t: Vec<str>
+    /// Isolated road parts.
+    pub none: Vec<str>
+    /// 4-way crossing parts.
+    pub all: Vec<str>
+    /// Primary-to-minor connector parts.
+    pub connector: Vec<str>
+    /// Sloped street stair parts.
+    pub stair: Vec<str>
+}
+
+priv fn vec1(s: str) -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(1u64)
+    v.push(s.clone())
+    v
+}
+
+priv fn clone_sv(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_ws(v: Vec<WeightedStr>) -> Vec<WeightedStr> {
+    let out: Vec<WeightedStr> = Vec.with_capacity<WeightedStr>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(WeightedStr { factor: v[i].factor, value: v[i].value.clone() })
+        i += 1u64
+    }
+    out
+}
+
+/// Returns default `StreetParts`.
+pub fn street_parts_default() -> StreetParts {
+    StreetParts {
+        full: vec1("street_full"),
+        straight: vec1("street_straight"),
+        end: vec1("street_end"),
+        bend: vec1("street_bend"),
+        t: vec1("street_t"),
+        none: vec1("street_none"),
+        all: vec1("street_all"),
+        connector: vec1("street_large_connector"),
+        stair: vec1("street_stair"),
+    }
+}
+
+/// Clones `StreetParts`.
+pub fn street_parts_clone(s: StreetParts) -> StreetParts {
+    StreetParts {
+        full: clone_sv(s.full), straight: clone_sv(s.straight), end: clone_sv(s.end),
+        bend: clone_sv(s.bend), t: clone_sv(s.t), none: clone_sv(s.none),
+        all: clone_sv(s.all), connector: clone_sv(s.connector), stair: clone_sv(s.stair),
+    }
+}
+
+/// Highway part-name bundle matching upstream `HighwayParts`.
+pub struct HighwayParts {
+    /// Straight tunnel parts.
+    pub tunnel: Vec<str>
+    /// Straight open parts.
+    pub open: Vec<str>
+    /// Straight bridge parts.
+    pub bridge: Vec<str>
+    /// Crossing tunnel parts.
+    pub tunnel_bi: Vec<str>
+    /// Crossing open parts.
+    pub open_bi: Vec<str>
+    /// Crossing bridge parts.
+    pub bridge_bi: Vec<str>
+    /// Bend tunnel parts.
+    pub tunnel_bend: Vec<str>
+    /// Bend open parts.
+    pub open_bend: Vec<str>
+    /// Bend bridge parts.
+    pub bridge_bend: Vec<str>
+    /// T-junction tunnel parts.
+    pub tunnel_t: Vec<str>
+    /// T-junction open parts.
+    pub open_t: Vec<str>
+    /// T-junction bridge parts.
+    pub bridge_t: Vec<str>
+}
+
+/// Returns default `HighwayParts`.
+pub fn highway_parts_default() -> HighwayParts {
+    HighwayParts {
+        tunnel: vec1("highway_tunnel"), open: vec1("highway_open"), bridge: vec1("highway_bridge"),
+        tunnel_bi: vec1("highway_tunnel_bi"), open_bi: vec1("highway_open_bi"), bridge_bi: vec1("highway_bridge_bi"),
+        tunnel_bend: vec1("highway_tunnel_bend"), open_bend: vec1("highway_open_bend"), bridge_bend: vec1("highway_bridge_bend"),
+        tunnel_t: vec1("highway_tunnel_t"), open_t: vec1("highway_open_t"), bridge_t: vec1("highway_bridge_t"),
+    }
+}
+
+/// Railway part-name bundle matching upstream `RailwayParts`.
+pub struct RailwayParts {
+    /// Underground station platform.
+    pub station_underground: Vec<str>
+    /// Open surface station.
+    pub station_open: Vec<str>
+    /// Roofed surface station.
+    pub station_open_roof: Vec<str>
+    /// Underground station with staircase shaft.
+    pub station_underground_stairs: Vec<str>
+    /// Intermediate staircase shaft.
+    pub station_staircase: Vec<str>
+    /// Surface staircase entrance.
+    pub station_staircase_surface: Vec<str>
+    /// East-west tunnel.
+    pub rails_horizontal: Vec<str>
+    /// East-west terminus.
+    pub rails_horizontal_end: Vec<str>
+    /// East-west underwater glass tunnel.
+    pub rails_horizontal_water: Vec<str>
+    /// North-south tunnel.
+    pub rails_vertical: Vec<str>
+    /// North-south underwater glass tunnel.
+    pub rails_vertical_water: Vec<str>
+    /// 3-way split junction.
+    pub rails_3split: Vec<str>
+    /// Double bend.
+    pub rails_bend: Vec<str>
+    /// Flat fallback rail part.
+    pub rails_flat: Vec<str>
+    /// 1-level descent ramp.
+    pub rails_down1: Vec<str>
+    /// 2-level descent ramp.
+    pub rails_down2: Vec<str>
+}
+
+/// Returns default `RailwayParts`.
+pub fn railway_parts_default() -> RailwayParts {
+    RailwayParts {
+        station_underground: vec1("station_underground"),
+        station_open: vec1("station_open"),
+        station_open_roof: vec1("station_openroof"),
+        station_underground_stairs: vec1("station_underground_stairs"),
+        station_staircase: vec1("station_staircase"),
+        station_staircase_surface: vec1("station_staircase_surface"),
+        rails_horizontal: vec1("rails_horizontal"),
+        rails_horizontal_end: vec1("rails_horizontal_end"),
+        rails_horizontal_water: vec1("rails_horizontal_water"),
+        rails_vertical: vec1("rails_vertical"),
+        rails_vertical_water: vec1("rails_vertical_water"),
+        rails_3split: vec1("rails_3split"),
+        rails_bend: vec1("rails_bend"),
+        rails_flat: vec1("rails_flat"),
+        rails_down1: vec1("rails_down1"),
+        rails_down2: vec1("rails_down2"),
+    }
+}
+
+/// Monorail part-name bundle matching upstream `MonorailParts`.
+pub struct MonorailParts {
+    /// Crossing monorail part.
+    pub both: str
+    /// Straight monorail part.
+    pub vertical: str
+    /// Sphere-entry station part.
+    pub station: str
+}
+
+/// Returns default `MonorailParts`.
+pub fn monorail_parts_default() -> MonorailParts {
+    MonorailParts { both: "monorails_both", vertical: "monorails_vertical", station: "monorails_station" }
+}
+
+/// City style (`data/<ns>/lostcities/citystyles/*.json`), flattened after `inherit` resolution.
+pub struct CityStyleAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Parent citystyle name (empty if root).
+    pub inherit: str
+    /// Referenced `StyleAsset` name.
+    pub style: str
+    /// Stuff decoration tags.
+    pub stuff_tags: Vec<str>
+    /// Optional `buildingsettings` overrides.
+    pub min_floors: Option<i32>
+    /// Optional max floors override.
+    pub max_floors: Option<i32>
+    /// Optional min cellars override.
+    pub min_cellars: Option<i32>
+    /// Optional max cellars override.
+    pub max_cellars: Option<i32>
+    /// Optional building chance override.
+    pub building_chance: Option<f32>
+    /// Optional explosion chance multiplier.
+    pub explosion_chance: Option<f32>
+    /// Street width (default `8`).
+    pub street_width: i32
+    /// Street border palette char (`'y'`).
+    pub border_char: u8
+    /// Street wall palette char (`'w'`).
+    pub wall_char: u8
+    /// Street surface palette char (`'S'`).
+    pub street_char: u8
+    /// Street base palette char (`'b'`).
+    pub street_base_char: u8
+    /// Street variant palette char (`'B'`).
+    pub street_variant_char: u8
+    /// Park elevation palette char (`'x'`).
+    pub park_elevation_char: u8
+    /// Optional park grass palette char (`0` = vanilla grass_block).
+    pub grass_char: u8
+    /// Corridor roof palette char (`'x'`).
+    pub corridor_roof_char: u8
+    /// Corridor glass palette char (`'+'`).
+    pub corridor_glass_char: u8
+    /// Optional glowstone palette char (`0` = vanilla glowstone).
+    pub glowstone_char: u8
+    /// Optional iron bars palette char (`0` = vanilla iron_bars).
+    pub ironbars_char: u8
+    /// Optional leaves palette char (`0` = default weighted leaves).
+    pub leaves_char: u8
+    /// Optional rubble dirt palette char (`0` = default mossy/moss).
+    pub rubble_dirt_char: u8
+    /// Rail main palette char (`'y'`).
+    pub rail_main_char: u8
+    /// Sphere glass palette char (`'Z'`).
+    pub sphere_glass_char: u8
+    /// Sphere side/border palette char (`'9'`).
+    pub sphere_border_char: u8
+    /// Sphere inner palette char (`'b'`).
+    pub sphere_inner_char: u8
+    /// Optional bridge support palette char (`0` = inherit worldstyle).
+    pub bridge_support_char: u8
+    /// Optional bridge support part name.
+    pub bridge_support_part: str
+    /// Standard street parts.
+    pub has_street_parts: bool
+    /// Standard street parts bundle.
+    pub street_parts: StreetParts
+    /// Whether `largeparts` was set.
+    pub has_large_parts: bool
+    /// Primary-road wide street parts bundle.
+    pub large_parts: StreetParts
+    /// Whether `tertiaryparts` was set.
+    pub has_tertiary_parts: bool
+    /// Tertiary-road street parts bundle.
+    pub tertiary_parts: StreetParts
+    /// Weighted building selector.
+    pub buildings: Vec<WeightedStr>
+    /// Whether `multibuildings` was explicitly defined (even if empty, as in `citystyle_border`).
+    pub has_multibuildings: bool
+    /// Weighted multibuilding selector.
+    pub multibuildings: Vec<WeightedStr>
+    /// Weighted bridge selector.
+    pub bridges: Vec<WeightedStr>
+    /// Weighted large-bridge selector.
+    pub large_bridges: Vec<WeightedStr>
+    /// Weighted building-front selector.
+    pub fronts: Vec<WeightedStr>
+    /// Weighted street-stair selector.
+    pub stairs: Vec<WeightedStr>
+    /// Weighted fountain selector.
+    pub fountains: Vec<WeightedStr>
+    /// Weighted park selector.
+    pub parks: Vec<WeightedStr>
+    /// Weighted rail-dungeon selector.
+    pub rail_dungeons: Vec<WeightedStr>
+}
+
+/// Simple `if_any` / `excluding` matcher for biomes, blocks, or IDs.
+pub struct TagMatcher {
+    /// Allowed entries (empty = any).
+    pub if_any: Vec<str>
+    /// Excluded entries.
+    pub excluding: Vec<str>
+}
+
+/// Returns an empty ("match anything") `TagMatcher`.
+pub fn matcher_any() -> TagMatcher {
+    TagMatcher { if_any: Vec.new<str>(), excluding: Vec.new<str>() }
+}
+
+/// Returns `true` when `m` imposes no restrictions.
+@budget(max_heap_allocs: 0)
+pub fn matcher_is_any(m: TagMatcher) -> bool {
+    m.if_any.is_empty() && m.excluding.is_empty()
+}
+
+/// Evaluates `m` against a biome ID and its basic vanilla tag classification.
+pub fn matcher_test_biome(m: TagMatcher, biome_id: str, is_ocean: bool, is_deep_ocean: bool, is_river: bool, is_beach: bool) -> bool {
+    let i: u64 = 0u64
+    while i < m.excluding.len() {
+        if biome_entry_hit(m.excluding[i], biome_id, is_ocean, is_deep_ocean, is_river, is_beach) {
+            return false
+        }
+        i += 1u64
+    }
+    if m.if_any.is_empty() { return true }
+    i = 0u64
+    while i < m.if_any.len() {
+        if biome_entry_hit(m.if_any[i], biome_id, is_ocean, is_deep_ocean, is_river, is_beach) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn biome_entry_hit(pat: str, biome_id: str, is_ocean: bool, is_deep_ocean: bool, is_river: bool, is_beach: bool) -> bool {
+    if pat == "#minecraft:is_ocean" { return is_ocean || is_deep_ocean }
+    if pat == "#minecraft:is_deep_ocean" { return is_deep_ocean }
+    if pat == "#minecraft:is_river" { return is_river }
+    if pat == "#minecraft:is_beach" { return is_beach }
+    if pat == "#minecraft:is_overworld" { return !biome_id.contains("nether") && !biome_id.contains("the_end") && biome_id != "minecraft:the_void" }
+    pat == biome_id
+}
+
+/// Scattered building reference inside `WorldStyleAsset`.
+pub struct ScatteredRef {
+    /// Target `ScatteredAsset` name.
+    pub name: str
+    /// Selection weight.
+    pub weight: i32
+    /// Maximum terrain height diff across footprint.
+    pub max_height_diff: i32
+    /// True when placed adjacent to a highway (gas station, restaurant).
+    pub near_highway: bool
+    /// Biome filter.
+    pub biomes: TagMatcher
+}
+
+/// Scattered settings block inside `WorldStyleAsset`.
+pub struct ScatteredSettings {
+    /// Whether scattered buildings are configured.
+    pub enabled: bool
+    /// Grid cell size in chunks.
+    pub area_size: i32
+    /// Spawn chance per cell.
+    pub chance: f32
+    /// Weight of choosing nothing.
+    pub weight_none: i32
+    /// Candidate references.
+    pub list: Vec<ScatteredRef>
+}
+
+/// Multi-building area settings inside `WorldStyleAsset`.
+@derive(Copy, Eq)
+pub struct MultiSettings {
+    /// Grid cell size in chunks (default `10`).
+    pub area_size: i32
+    /// Minimum multibuildings attempted per cell.
+    pub minimum: i32
+    /// Maximum multibuildings attempted per cell.
+    pub maximum: i32
+    /// Required fraction of footprint matching chosen city style (default `0.8`).
+    pub correct_style_factor: f32
+    /// Placement attempts per multibuilding (default `50`).
+    pub attempts: i32
+}
+
+/// Biome-weighted citystyle choice inside `WorldStyleAsset`.
+pub struct CityStyleChoice {
+    /// Selection weight.
+    pub factor: f32
+    /// Target citystyle name.
+    pub citystyle: str
+    /// Biome filter.
+    pub biomes: TagMatcher
+}
+
+/// Biome multiplier on `city_factor`.
+pub struct CityBiomeMult {
+    /// Multiplier applied to `city_factor`.
+    pub multiplier: f32
+    /// Biome filter.
+    pub biomes: TagMatcher
+}
+
+/// World style (`data/<ns>/lostcities/worldstyles/*.json`).
+pub struct WorldStyleAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Style used outside cities.
+    pub outside_style: str
+    /// Bridge support palette char (`0` if unset).
+    pub bridge_support: u8
+    /// Highway support palette char (`0` if unset).
+    pub highway_support: u8
+    /// Optional bridge support part.
+    pub bridge_support_part: str
+    /// Optional highway support part.
+    pub highway_support_part: str
+    /// Railway clearance in 6-block floor units (default `1`).
+    pub rail_part_height6: i32
+    /// Whether railway avoidance blocks railways (`"block_railway"`).
+    pub railway_block: bool
+    /// Multi-building placement settings.
+    pub multi: MultiSettings
+    /// Scattered building settings.
+    pub scattered: ScatteredSettings
+    /// Highway part selector.
+    pub highway_parts: HighwayParts
+    /// Railway part selector.
+    pub railway_parts: RailwayParts
+    /// Monorail part selector.
+    pub monorail_parts: MonorailParts
+    /// Optional city-sphere center part.
+    pub sphere_center_part: str
+    /// Optional city-sphere center part Y offset.
+    pub sphere_center_offset: i32
+    /// Biome multipliers.
+    pub biome_mults: Vec<CityBiomeMult>
+    /// City style choices.
+    pub city_styles: Vec<CityStyleChoice>
+}
+
+/// Scattered building asset (`data/<ns>/lostcities/scattered/*.json`).
+pub struct ScatteredAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Single-chunk building choices.
+    pub buildings: Vec<str>
+    /// Optional multibuilding name.
+    pub multibuilding: str
+    /// Terrain height mode: `"highest"`, `"lowest"`, `"average"`, `"ocean"`.
+    pub terrain_height: str
+    /// Terrain fix mode: `"none"`, `"repeatslice"`, `"clear"`.
+    pub terrain_fix: str
+    /// Vertical offset applied to placement.
+    pub height_offset: i32
+    /// Whether the building may rotate to face a highway.
+    pub rotatable: bool
+    /// Whether adjacent highway iron-bar railings are cleared.
+    pub clear_highway_railing: bool
+    /// Optional support part repeated down to solid ground.
+    pub support_part: str
+}
+
+/// Interior/exterior decoration rule (`data/<ns>/lostcities/stuff/*.json`).
+pub struct StuffAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Tags linking this asset to `CityStyleAsset.stuff_tags`.
+    pub tags: Vec<str>
+    /// Vertical column of palette characters.
+    pub column: str
+    /// Minimum placements per chunk.
+    pub min_count: i32
+    /// Maximum placements per chunk.
+    pub max_count: i32
+    /// Random attempts per placement.
+    pub attempts: i32
+    /// Optional minimum Y.
+    pub min_height: Option<i32>
+    /// Optional maximum Y.
+    pub max_height: Option<i32>
+    /// Optional `inbuilding` filter.
+    pub in_building: Option<bool>
+    /// Optional `seesky` filter.
+    pub see_sky: Option<bool>
+    /// Biome filter.
+    pub biomes: TagMatcher
+    /// Lower supporting block filter.
+    pub blocks: TagMatcher
+    /// Upper ceiling block filter.
+    pub upper_blocks: TagMatcher
+    /// Building ID filter.
+    pub buildings: TagMatcher
+}
+
+/// Predefined building placed inside a `PredefinedCityAsset`.
+pub struct PredefBuilding {
+    /// Building or multibuilding name.
+    pub building: str
+    /// Relative chunk X from city center.
+    pub rel_cx: i32
+    /// Relative chunk Z from city center.
+    pub rel_cz: i32
+    /// True when `building` refers to a `MultiBuildingAsset`.
+    pub multi: bool
+    /// Prevent ruin decay on this building.
+    pub prevent_ruins: bool
+}
+
+/// Predefined street placed inside a `PredefinedCityAsset`.
+@derive(Copy, Eq)
+pub struct PredefStreet {
+    /// Relative chunk X from city center.
+    pub rel_cx: i32
+    /// Relative chunk Z from city center.
+    pub rel_cz: i32
+}
+
+/// Predefined city (`data/<ns>/lostcities/predefinedcities/*.json`).
+pub struct PredefinedCityAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Dimension ID (for example `"minecraft:overworld"`).
+    pub dimension: str
+    /// Center chunk X.
+    pub cx: i32
+    /// Center chunk Z.
+    pub cz: i32
+    /// Radius in blocks.
+    pub radius: i32
+    /// Optional forced citystyle.
+    pub city_style: str
+    /// Forced buildings.
+    pub buildings: Vec<PredefBuilding>
+    /// Forced streets.
+    pub streets: Vec<PredefStreet>
+}
+
+/// Predefined city sphere (`data/<ns>/lostcities/predefinedspheres/*.json`).
+pub struct PredefinedSphereAsset {
+    /// Canonical `ns:name` ID.
+    pub id: str
+    /// Dimension ID.
+    pub dimension: str
+    /// Center chunk X.
+    pub cx: i32
+    /// Center chunk Z.
+    pub cz: i32
+    /// Center block X.
+    pub center_x: i32
+    /// Center block Z.
+    pub center_z: i32
+    /// Radius in blocks.
+    pub radius: i32
+}
+
+/// All 13 Lost Cities data-driven registries indexed by canonical `ns:name`.
+pub struct AssetRegistry {
+    /// Loaded `Data.data_revision()` (`0` if not yet loaded from host).
+    pub revision: u64
+    /// Whether `assets_finalize` has run.
+    pub ready: bool
+    /// Total parse errors encountered during the last load.
+    pub error_count: u32
+    /// First parse error message (empty if clean).
+    pub first_error: str
+    /// Variants list and ID index.
+    pub variants: Vec<VariantAsset>
+    /// Variant name -> index.
+    pub variant_idx: Map<str, u32>
+    /// Palettes (named + inline `__local__` palettes).
+    pub palettes: Vec<PaletteAsset>
+    /// Named palette ID -> index.
+    pub palette_idx: Map<str, u32>
+    /// Building parts.
+    pub parts: Vec<BuildingPart>
+    /// Part ID -> index.
+    pub part_idx: Map<str, u32>
+    /// Buildings.
+    pub buildings: Vec<BuildingAsset>
+    /// Building ID -> index.
+    pub building_idx: Map<str, u32>
+    /// Multi-buildings.
+    pub multibuildings: Vec<MultiBuildingAsset>
+    /// Multi-building ID -> index.
+    pub multi_idx: Map<str, u32>
+    /// Styles.
+    pub styles: Vec<StyleAsset>
+    /// Style ID -> index.
+    pub style_idx: Map<str, u32>
+    /// City styles.
+    pub citystyles: Vec<CityStyleAsset>
+    /// City style ID -> index.
+    pub citystyle_idx: Map<str, u32>
+    /// World styles.
+    pub worldstyles: Vec<WorldStyleAsset>
+    /// World style ID -> index.
+    pub worldstyle_idx: Map<str, u32>
+    /// Conditions.
+    pub conditions: Vec<ConditionAsset>
+    /// Condition ID -> index.
+    pub condition_idx: Map<str, u32>
+    /// Scattered buildings.
+    pub scattered: Vec<ScatteredAsset>
+    /// Scattered ID -> index.
+    pub scattered_idx: Map<str, u32>
+    /// Stuff decorations.
+    pub stuff: Vec<StuffAsset>
+    /// Predefined cities.
+    pub predef_cities: Vec<PredefinedCityAsset>
+    /// Predefined spheres.
+    pub predef_spheres: Vec<PredefinedSphereAsset>
+}
+
+/// Creates an empty `AssetRegistry`.
+pub fn assets_new() -> AssetRegistry {
+    AssetRegistry {
+        revision: 0u64, ready: false, error_count: 0u32, first_error: "",
+        variants: Vec.new<VariantAsset>(), variant_idx: Map.new<str, u32>(),
+        palettes: Vec.new<PaletteAsset>(), palette_idx: Map.new<str, u32>(),
+        parts: Vec.new<BuildingPart>(), part_idx: Map.new<str, u32>(),
+        buildings: Vec.new<BuildingAsset>(), building_idx: Map.new<str, u32>(),
+        multibuildings: Vec.new<MultiBuildingAsset>(), multi_idx: Map.new<str, u32>(),
+        styles: Vec.new<StyleAsset>(), style_idx: Map.new<str, u32>(),
+        citystyles: Vec.new<CityStyleAsset>(), citystyle_idx: Map.new<str, u32>(),
+        worldstyles: Vec.new<WorldStyleAsset>(), worldstyle_idx: Map.new<str, u32>(),
+        conditions: Vec.new<ConditionAsset>(), condition_idx: Map.new<str, u32>(),
+        scattered: Vec.new<ScatteredAsset>(), scattered_idx: Map.new<str, u32>(),
+        stuff: Vec.new<StuffAsset>(),
+        predef_cities: Vec.new<PredefinedCityAsset>(),
+        predef_spheres: Vec.new<PredefinedSphereAsset>(),
+    }
+}
+
+priv fn rec_err(mut reg: AssetRegistry, msg: str) {
+    reg.error_count += 1u32
+    if reg.first_error.is_empty() {
+        reg.first_error = msg.clone()
+    }
+}
+
+priv fn j_char(doc: JsonDoc, idx: u32) -> u8 {
+    if j_str(doc, idx) is .Some(s) {
+        if !s.is_empty() && s.byte(0u64) < 128u8 {
+            return s.byte(0u64)
+        }
+    }
+    0u8
+}
+
+priv fn parse_weighted_blocks(doc: JsonDoc, arr: u32) -> Vec<WeightedBlock> {
+    let out: Vec<WeightedBlock> = Vec.new<WeightedBlock>()
+    let n: u64 = j_arr_len(doc, arr)
+    let i: u64 = 0u64
+    while i < n {
+        let el: u32 = j_arr_get(doc, arr, i)
+        let w: i32 = j_i32(doc, j_field(doc, el, "random")) ?? 1i32
+        let b: str = j_str(doc, j_field(doc, el, "block")) ?? ""
+        if !b.is_empty() && w > 0i32 {
+            out.push(WeightedBlock { weight: w, block: move b })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_palette_entries(doc: JsonDoc, arr: u32) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = Vec.new<PaletteEntry>()
+    let n: u64 = j_arr_len(doc, arr)
+    let i: u64 = 0u64
+    while i < n {
+        let el: u32 = j_arr_get(doc, arr, i)
+        let ch: u8 = j_char(doc, j_field(doc, el, "char"))
+        if ch != 0u8 {
+            let block: str = j_str(doc, j_field(doc, el, "block")) ?? ""
+            let blocks: Vec<WeightedBlock> = parse_weighted_blocks(doc, j_field(doc, el, "blocks"))
+            let variant: str = j_str(doc, j_field(doc, el, "variant")) ?? ""
+            let from_char: u8 = j_char(doc, j_field(doc, el, "frompalette"))
+            let damaged: str = j_str(doc, j_field(doc, el, "damaged")) ?? ""
+            let is_torch: bool = j_bool(doc, j_field(doc, el, "torch")) ?? false
+            let loot: str = j_str(doc, j_field(doc, el, "loot")) ?? ""
+            let mob: str = j_str(doc, j_field(doc, el, "mob")) ?? ""
+            let tag_idx: u32 = j_field(doc, el, "tag")
+            let nbt: Vec<u8> = if tag_idx != NONE_U32 { json_obj_to_nbt(doc, tag_idx) } else { Vec.new<u8>() }
+            out.push(PaletteEntry {
+                ch, block: move block, blocks: move blocks, variant: move variant,
+                from_char, damaged: move damaged,
+                info: PaletteInfo { is_torch, loot: move loot, mob: move mob, nbt: move nbt },
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_cond_test(doc: JsonDoc, obj: u32) -> ConditionTest {
+    let has_range: bool = false
+    let rmin: i32 = 0i32
+    let rmax: i32 = 0i32
+    if j_str(doc, j_field(doc, obj, "range")) is .Some(rs) {
+        let parts: Vec<str> = rs.split(",")
+        if parts.len() == 2u64 {
+            let a: Option<i64> = try { .Some(std.num.parse_i64(parts[0u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            let b: Option<i64> = try { .Some(std.num.parse_i64(parts[1u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if a is .Some(av) && b is .Some(bv) {
+                has_range = true
+                rmin = av.to_i32()
+                rmax = bv.to_i32()
+            }
+        }
+    }
+    ConditionTest {
+        top: j_bool(doc, j_field(doc, obj, "top")),
+        ground: j_bool(doc, j_field(doc, obj, "ground")),
+        cellar: j_bool(doc, j_field(doc, obj, "cellar")),
+        is_building: j_bool(doc, j_field(doc, obj, "isbuilding")),
+        is_sphere: j_bool(doc, j_field(doc, obj, "issphere")),
+        floor: j_i32(doc, j_field(doc, obj, "floor")),
+        chunk_x: j_i32(doc, j_field(doc, obj, "chunkx")),
+        chunk_z: j_i32(doc, j_field(doc, obj, "chunkz")),
+        below_part: j_str_or_list(doc, j_field(doc, obj, "belowpart")),
+        in_part: j_str_or_list(doc, j_field(doc, obj, "inpart")),
+        in_building: j_str_or_list(doc, j_field(doc, obj, "inbuilding")),
+        in_biome: j_str_or_list(doc, j_field(doc, obj, "inbiome")),
+        has_range, range_min: rmin, range_max: rmax,
+    }
+}
+
+priv fn parse_part_refs(doc: JsonDoc, arr: u32) -> Vec<PartRef> {
+    let out: Vec<PartRef> = Vec.new<PartRef>()
+    let n: u64 = j_arr_len(doc, arr)
+    let i: u64 = 0u64
+    while i < n {
+        let el: u32 = j_arr_get(doc, arr, i)
+        if j_str(doc, j_field(doc, el, "part")) is .Some(pn) {
+            out.push(PartRef { part: move pn, cond: parse_cond_test(doc, el) })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_weighted_strs(doc: JsonDoc, arr: u32, val_key: str) -> Vec<WeightedStr> {
+    let out: Vec<WeightedStr> = Vec.new<WeightedStr>()
+    let n: u64 = j_arr_len(doc, arr)
+    let i: u64 = 0u64
+    while i < n {
+        let el: u32 = j_arr_get(doc, arr, i)
+        let f: f32 = (j_f64(doc, j_field(doc, el, "factor")) ?? 1.0f64).to_f32()
+        if j_str(doc, j_field(doc, el, val_key)) is .Some(v) {
+            if f > 0.0f32 {
+                out.push(WeightedStr { factor: f, value: move v })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_matcher(doc: JsonDoc, obj: u32) -> TagMatcher {
+    if obj == NONE_U32 { return matcher_any() }
+    TagMatcher {
+        if_any: j_str_or_list(doc, j_field(doc, obj, "if_any")),
+        excluding: j_str_or_list(doc, j_field(doc, obj, "excluding")),
+    }
+}
+
+priv fn j_list_or_def(doc: JsonDoc, obj: u32, key: str, def: str) -> Vec<str> {
+    let f: u32 = j_field(doc, obj, key)
+    if f == NONE_U32 { return vec1(def) }
+    let v: Vec<str> = j_str_or_list(doc, f)
+    if v.is_empty() { vec1(def) } else { v }
+}
+
+priv fn parse_street_parts(doc: JsonDoc, obj: u32) -> StreetParts {
+    StreetParts {
+        full: j_list_or_def(doc, obj, "full", "street_full"),
+        straight: j_list_or_def(doc, obj, "straight", "street_straight"),
+        end: j_list_or_def(doc, obj, "end", "street_end"),
+        bend: j_list_or_def(doc, obj, "bend", "street_bend"),
+        t: j_list_or_def(doc, obj, "t", "street_t"),
+        none: j_list_or_def(doc, obj, "none", "street_none"),
+        all: j_list_or_def(doc, obj, "all", "street_all"),
+        connector: j_list_or_def(doc, obj, "connector", "street_large_connector"),
+        stair: j_list_or_def(doc, obj, "stair", "street_stair"),
+    }
+}
+
+/// Parses and registers one asset JSON file of registry `kind` (e.g. `"parts"`, `"palettes"`) under `id` (`"ns:name"`).
+pub fn assets_load_json(mut reg: AssetRegistry, kind: str, raw_id: str, json: str) -> bool {
+    let id: str = norm_lc_id(raw_id)
+    let doc: JsonDoc = json_parse(json)
+    if doc.root == NONE_U32 {
+        rec_err(mut reg, "$kind/$id: ${doc.err}")
+        return false
+    }
+    let r: u32 = doc.root
+    if kind == "variants" {
+        let blocks: Vec<WeightedBlock> = parse_weighted_blocks(doc, j_field(doc, r, "blocks"))
+        let idx: u32 = reg.variants.len().to_u32()
+        reg.variant_idx.insert(id.clone(), idx)
+        reg.variants.push(VariantAsset { id: move id, blocks: move blocks })
+        return true
+    }
+    if kind == "palettes" {
+        let entries: Vec<PaletteEntry> = parse_palette_entries(doc, j_field(doc, r, "palette"))
+        let idx: u32 = reg.palettes.len().to_u32()
+        reg.palette_idx.insert(id.clone(), idx)
+        reg.palettes.push(PaletteAsset { id: move id, entries: move entries })
+        return true
+    }
+    if kind == "parts" {
+        let xs: i32 = clamp_i32(j_i32(doc, j_field(doc, r, "xsize")) ?? 16i32, 1i32, 16i32)
+        let zs: i32 = clamp_i32(j_i32(doc, j_field(doc, r, "zsize")) ?? 16i32, 1i32, 16i32)
+        let sl_arr: u32 = j_field(doc, r, "slices")
+        let ys: i32 = j_arr_len(doc, sl_arr).to_i32()
+        let cols: u64 = (xs * zs).to_u64()
+        let vdata: Vec<u8> = Vec.filled<u8>(cols * ys.to_u64(), ' ')
+        let col_used: Vec<u8> = Vec.filled<u8>(cols, 0u8)
+        let y: i32 = 0i32
+        while y < ys {
+            let row_arr: u32 = j_arr_get(doc, sl_arr, y.to_u64())
+            let z: i32 = 0i32
+            while z < zs {
+                if j_str(doc, j_arr_get(doc, row_arr, z.to_u64())) is .Some(row) {
+                    let x: i32 = 0i32
+                    while x < xs && x.to_u64() < row.len() {
+                        let ch: u8 = row.byte(x.to_u64())
+                        let ci: u64 = (z * xs + x).to_u64()
+                        vdata[ci * ys.to_u64() + y.to_u64()] = ch
+                        if ch != ' ' { col_used[ci] = 1u8 }
+                        x += 1i32
+                    }
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        let lp_idx: u32 = NONE_U32
+        let pal_arr: u32 = j_field(doc, r, "palette")
+        if pal_arr != NONE_U32 {
+            let entries: Vec<PaletteEntry> = parse_palette_entries(doc, pal_arr)
+            lp_idx = reg.palettes.len().to_u32()
+            reg.palettes.push(PaletteAsset { id: "__local_part__$id", entries: move entries })
+        }
+        let ref_pal: str = j_str(doc, j_field(doc, r, "refpalette")) ?? ""
+        let meta: Vec<PartMeta> = Vec.new<PartMeta>()
+        let m_nowater: bool = false
+        let m_forcedair: bool = false
+        let m_dontconnect: bool = false
+        let m_support: u8 = 0u8
+        let m_z1: i32 = -1i32
+        let m_z2: i32 = -1i32
+        let ma: u32 = j_field(doc, r, "meta")
+        let mi: u64 = 0u64
+        while mi < j_arr_len(doc, ma) {
+            let me: u32 = j_arr_get(doc, ma, mi)
+            let mk: str = j_str(doc, j_field(doc, me, "key")) ?? ""
+            let mb: Option<bool> = j_bool(doc, j_field(doc, me, "boolean"))
+            let miv: Option<i32> = j_i32(doc, j_field(doc, me, "integer"))
+            let mf: Option<f32> = if j_f64(doc, j_field(doc, me, "float")) is .Some(fv) { .Some(fv.to_f32()) } else { .None }
+            let mc: u8 = j_char(doc, j_field(doc, me, "char"))
+            let ms: str = j_str(doc, j_field(doc, me, "string")) ?? ""
+            if mk == "nowater" { m_nowater = mb ?? false }
+            else if mk == "forcedair" { m_forcedair = mb ?? false }
+            else if mk == "dontconnect" { m_dontconnect = mb ?? false }
+            else if mk == "support" { m_support = mc }
+            else if mk == "z1" { m_z1 = miv ?? -1i32 }
+            else if mk == "z2" { m_z2 = miv ?? -1i32 }
+            meta.push(PartMeta { key: move mk, b: mb, i: miv, f: mf, ch: mc, s: move ms })
+            mi += 1u64
+        }
+        let sn: str = short_lc_id(id)
+        let idx: u32 = reg.parts.len().to_u32()
+        reg.part_idx.insert(id.clone(), idx)
+        reg.parts.push(BuildingPart {
+            id: move id, short_name: move sn, x_size: xs, z_size: zs, y_size: ys,
+            vdata: move vdata, col_used: move col_used,
+            local_palette_idx: lp_idx, ref_palette: move ref_pal, meta: move meta,
+            meta_nowater: m_nowater, meta_forcedair: m_forcedair, meta_dontconnect: m_dontconnect,
+            meta_support: m_support, meta_z1: m_z1, meta_z2: m_z2,
+        })
+        return true
+    }
+    if kind == "buildings" {
+        let filler: u8 = j_char(doc, j_field(doc, r, "filler"))
+        let rubble: u8 = j_char(doc, j_field(doc, r, "rubble"))
+        let lp_idx: u32 = NONE_U32
+        let pal_arr: u32 = j_field(doc, r, "palette")
+        if pal_arr != NONE_U32 {
+            let entries: Vec<PaletteEntry> = parse_palette_entries(doc, pal_arr)
+            lp_idx = reg.palettes.len().to_u32()
+            reg.palettes.push(PaletteAsset { id: "__local_bldg__$id", entries: move entries })
+        }
+        let sn: str = short_lc_id(id)
+        let idx: u32 = reg.buildings.len().to_u32()
+        reg.building_idx.insert(id.clone(), idx)
+        reg.buildings.push(BuildingAsset {
+            id: move id, short_name: move sn,
+            filler: if filler == 0u8 { '#' } else { filler },
+            rubble,
+            min_floors: j_i32(doc, j_field(doc, r, "minfloors")) ?? -1i32,
+            max_floors: j_i32(doc, j_field(doc, r, "maxfloors")) ?? -1i32,
+            min_cellars: j_i32(doc, j_field(doc, r, "mincellars")) ?? -1i32,
+            max_cellars: j_i32(doc, j_field(doc, r, "maxcellars")) ?? -1i32,
+            allow_doors: j_bool(doc, j_field(doc, r, "allowDoors")) ?? (j_bool(doc, j_field(doc, r, "allowdoors")) ?? true),
+            allow_fillers: j_bool(doc, j_field(doc, r, "allowFillers")) ?? (j_bool(doc, j_field(doc, r, "allowfillers")) ?? true),
+            override_floors: j_bool(doc, j_field(doc, r, "overrideFloors")) ?? (j_bool(doc, j_field(doc, r, "overridefloors")) ?? false),
+            prefers_lonely: (j_f64(doc, j_field(doc, r, "preferslonely")) ?? 0.0f64).to_f32(),
+            local_palette_idx: lp_idx,
+            ref_palette: j_str(doc, j_field(doc, r, "refpalette")) ?? "",
+            parts: parse_part_refs(doc, j_field(doc, r, "parts")),
+            parts2: parse_part_refs(doc, j_field(doc, r, "parts2")),
+        })
+        return true
+    }
+    if kind == "multibuildings" {
+        let dx: i32 = clamp_i32(j_i32(doc, j_field(doc, r, "dimx")) ?? 2i32, 1i32, 8i32)
+        let dz: i32 = clamp_i32(j_i32(doc, j_field(doc, r, "dimz")) ?? 2i32, 1i32, 8i32)
+        let grid: Vec<str> = Vec.with_capacity<str>((dx * dz).to_u64())
+        let ba: u32 = j_field(doc, r, "buildings")
+        let x: i32 = 0i32
+        while x < dx {
+            let col: u32 = j_arr_get(doc, ba, x.to_u64())
+            let z: i32 = 0i32
+            while z < dz {
+                let bn: str = j_str(doc, j_arr_get(doc, col, z.to_u64())) ?? ""
+                grid.push(move bn)
+                z += 1i32
+            }
+            x += 1i32
+        }
+        let idx: u32 = reg.multibuildings.len().to_u32()
+        reg.multi_idx.insert(id.clone(), idx)
+        reg.multibuildings.push(MultiBuildingAsset { id: move id, dim_x: dx, dim_z: dz, grid: move grid })
+        return true
+    }
+    if kind == "styles" {
+        let rp: u32 = j_field(doc, r, "randompalettes")
+        let layers: Vec<Vec<WeightedStr>> = Vec.new<Vec<WeightedStr>>()
+        let i: u64 = 0u64
+        while i < j_arr_len(doc, rp) {
+            layers.push(parse_weighted_strs(doc, j_arr_get(doc, rp, i), "palette"))
+            i += 1u64
+        }
+        let idx: u32 = reg.styles.len().to_u32()
+        reg.style_idx.insert(id.clone(), idx)
+        reg.styles.push(StyleAsset { id: move id, layers: move layers })
+        return true
+    }
+    if kind == "conditions" {
+        let va: u32 = j_field(doc, r, "values")
+        let vals: Vec<ConditionValue> = Vec.new<ConditionValue>()
+        let i: u64 = 0u64
+        while i < j_arr_len(doc, va) {
+            let el: u32 = j_arr_get(doc, va, i)
+            let f: f32 = (j_f64(doc, j_field(doc, el, "factor")) ?? 1.0f64).to_f32()
+            if j_str(doc, j_field(doc, el, "value")) is .Some(v) {
+                vals.push(ConditionValue { factor: f, value: move v, cond: parse_cond_test(doc, el) })
+            }
+            i += 1u64
+        }
+        let idx: u32 = reg.conditions.len().to_u32()
+        reg.condition_idx.insert(id.clone(), idx)
+        reg.conditions.push(ConditionAsset { id: move id, values: move vals })
+        return true
+    }
+    if kind == "citystyles" {
+        let bs: u32 = j_field(doc, r, "buildingsettings")
+        let sb: u32 = j_field(doc, r, "streetblocks")
+        let pb: u32 = j_field(doc, r, "parkblocks")
+        let cb: u32 = j_field(doc, r, "corridorblocks")
+        let rb: u32 = j_field(doc, r, "railblocks")
+        let spb: u32 = j_field(doc, r, "sphereblocks")
+        let sel: u32 = j_field(doc, r, "selectors")
+        let sp_node: u32 = j_field(doc, sb, "parts")
+        let lp_node: u32 = j_field(doc, sb, "largeparts")
+        let tp_node: u32 = j_field(doc, sb, "tertiaryparts")
+        let mb_node: u32 = j_field(doc, sel, "multibuildings")
+        let bc_opt: Option<f32> = if j_f64(doc, j_field(doc, bs, "buildingchance")) is .Some(v) { .Some(v.to_f32()) } else { .None }
+        let ec_opt: Option<f32> = if j_f64(doc, j_field(doc, r, "explosionchance")) is .Some(v) { .Some(v.to_f32()) } else { .None }
+        let idx: u32 = reg.citystyles.len().to_u32()
+        reg.citystyle_idx.insert(id.clone(), idx)
+        reg.citystyles.push(CityStyleAsset {
+            id: move id,
+            inherit: j_str(doc, j_field(doc, r, "inherit")) ?? "",
+            style: j_str(doc, j_field(doc, r, "style")) ?? "",
+            stuff_tags: j_str_or_list(doc, j_field(doc, r, "stuff_tags")),
+            min_floors: j_i32(doc, j_field(doc, bs, "minfloors")),
+            max_floors: j_i32(doc, j_field(doc, bs, "maxfloors")),
+            min_cellars: j_i32(doc, j_field(doc, bs, "mincellars")),
+            max_cellars: j_i32(doc, j_field(doc, bs, "maxcellars")),
+            building_chance: bc_opt,
+            explosion_chance: ec_opt,
+            street_width: j_i32(doc, j_field(doc, sb, "width")) ?? -1i32,
+            border_char: j_char(doc, j_field(doc, sb, "border")),
+            wall_char: j_char(doc, j_field(doc, sb, "wall")),
+            street_char: j_char(doc, j_field(doc, sb, "street")),
+            street_base_char: j_char(doc, j_field(doc, sb, "streetbase")),
+            street_variant_char: j_char(doc, j_field(doc, sb, "streetvariant")),
+            park_elevation_char: j_char(doc, j_field(doc, pb, "elevation")),
+            grass_char: j_char(doc, j_field(doc, pb, "grass")),
+            corridor_roof_char: j_char(doc, j_field(doc, cb, "roof")),
+            corridor_glass_char: j_char(doc, j_field(doc, cb, "glass")),
+            glowstone_char: j_char(doc, j_field(doc, r, "glowstone")),
+            ironbars_char: j_char(doc, j_field(doc, r, "ironbars")),
+            leaves_char: j_char(doc, j_field(doc, r, "leaves")),
+            rubble_dirt_char: j_char(doc, j_field(doc, r, "rubbledirt")),
+            rail_main_char: j_char(doc, j_field(doc, rb, "railmain")),
+            sphere_glass_char: j_char(doc, j_field(doc, spb, "glass")),
+            sphere_border_char: j_char(doc, j_field(doc, spb, "border")),
+            sphere_inner_char: j_char(doc, j_field(doc, spb, "inner")),
+            bridge_support_char: j_char(doc, j_field(doc, r, "bridgesupport")),
+            bridge_support_part: j_str(doc, j_field(doc, r, "bridgesupportpart")) ?? "",
+            has_street_parts: sp_node != NONE_U32,
+            street_parts: if sp_node != NONE_U32 { parse_street_parts(doc, sp_node) } else { street_parts_default() },
+            has_large_parts: lp_node != NONE_U32,
+            large_parts: if lp_node != NONE_U32 { parse_street_parts(doc, lp_node) } else { street_parts_default() },
+            has_tertiary_parts: tp_node != NONE_U32,
+            tertiary_parts: if tp_node != NONE_U32 { parse_street_parts(doc, tp_node) } else { street_parts_default() },
+            buildings: parse_weighted_strs(doc, j_field(doc, sel, "buildings"), "value"),
+            has_multibuildings: mb_node != NONE_U32,
+            multibuildings: parse_weighted_strs(doc, mb_node, "value"),
+            bridges: parse_weighted_strs(doc, j_field(doc, sel, "bridges"), "value"),
+            large_bridges: parse_weighted_strs(doc, j_field(doc, sel, "largebridges"), "value"),
+            fronts: parse_weighted_strs(doc, j_field(doc, sel, "fronts"), "value"),
+            stairs: parse_weighted_strs(doc, j_field(doc, sel, "stairs"), "value"),
+            fountains: parse_weighted_strs(doc, j_field(doc, sel, "fountains"), "value"),
+            parks: parse_weighted_strs(doc, j_field(doc, sel, "parks"), "value"),
+            rail_dungeons: parse_weighted_strs(doc, j_field(doc, sel, "raildungeons"), "value"),
+        })
+        return true
+    }
+    if kind == "worldstyles" {
+        let ms: u32 = j_field(doc, r, "multisettings")
+        let multi: MultiSettings = MultiSettings {
+            area_size: clamp_i32(j_i32(doc, j_field(doc, ms, "areasize")) ?? 10i32, 2i32, 64i32),
+            minimum: max_i32(0i32, j_i32(doc, j_field(doc, ms, "minimum")) ?? 1i32),
+            maximum: max_i32(0i32, j_i32(doc, j_field(doc, ms, "maximum")) ?? 5i32),
+            correct_style_factor: (j_f64(doc, j_field(doc, ms, "correctstylefactor")) ?? 0.8f64).to_f32(),
+            attempts: clamp_i32(j_i32(doc, j_field(doc, ms, "attempts")) ?? 50i32, 1i32, 500i32),
+        }
+        let sc: u32 = j_field(doc, r, "scattered")
+        let slist: Vec<ScatteredRef> = Vec.new<ScatteredRef>()
+        if sc != NONE_U32 {
+            let la: u32 = j_field(doc, sc, "list")
+            let i: u64 = 0u64
+            while i < j_arr_len(doc, la) {
+                let el: u32 = j_arr_get(doc, la, i)
+                if j_str(doc, j_field(doc, el, "name")) is .Some(nm) {
+                    slist.push(ScatteredRef {
+                        name: move nm,
+                        weight: max_i32(0i32, j_i32(doc, j_field(doc, el, "weight")) ?? 1i32),
+                        max_height_diff: j_i32(doc, j_field(doc, el, "maxheightdiff")) ?? 10i32,
+                        near_highway: j_bool(doc, j_field(doc, el, "nearhighway")) ?? false,
+                        biomes: parse_matcher(doc, j_field(doc, el, "biomes")),
+                    })
+                }
+                i += 1u64
+            }
+        }
+        let scattered: ScatteredSettings = ScatteredSettings {
+            enabled: sc != NONE_U32 && !slist.is_empty(),
+            area_size: clamp_i32(j_i32(doc, j_field(doc, sc, "areasize")) ?? 8i32, 2i32, 64i32),
+            chance: (j_f64(doc, j_field(doc, sc, "chance")) ?? 0.0f64).to_f32(),
+            weight_none: max_i32(0i32, j_i32(doc, j_field(doc, sc, "weightnone")) ?? 0i32),
+            list: move slist,
+        }
+        let set_n: u32 = j_field(doc, r, "settings")
+        let ra: str = j_str(doc, j_field(doc, set_n, "railwayavoidance")) ?? "ignore"
+        let bms: Vec<CityBiomeMult> = Vec.new<CityBiomeMult>()
+        let bma: u32 = j_field(doc, r, "citybiomemultipliers")
+        let i: u64 = 0u64
+        while i < j_arr_len(doc, bma) {
+            let el: u32 = j_arr_get(doc, bma, i)
+            bms.push(CityBiomeMult {
+                multiplier: (j_f64(doc, j_field(doc, el, "multiplier")) ?? 1.0f64).to_f32(),
+                biomes: parse_matcher(doc, j_field(doc, el, "biomes")),
+            })
+            i += 1u64
+        }
+        let csc: Vec<CityStyleChoice> = Vec.new<CityStyleChoice>()
+        let csa: u32 = j_field(doc, r, "citystyles")
+        i = 0u64
+        while i < j_arr_len(doc, csa) {
+            let el: u32 = j_arr_get(doc, csa, i)
+            if j_str(doc, j_field(doc, el, "citystyle")) is .Some(csn) {
+                csc.push(CityStyleChoice {
+                    factor: (j_f64(doc, j_field(doc, el, "factor")) ?? 1.0f64).to_f32(),
+                    citystyle: move csn,
+                    biomes: parse_matcher(doc, j_field(doc, el, "biomes")),
+                })
+            }
+            i += 1u64
+        }
+        let ps: u32 = j_field(doc, r, "partselector")
+        let hp_n: u32 = j_field(doc, ps, "highwayparts")
+        let hp: HighwayParts = if hp_n == NONE_U32 { highway_parts_default() } else {
+            HighwayParts {
+                tunnel: j_list_or_def(doc, hp_n, "tunnel", "highway_tunnel"),
+                open: j_list_or_def(doc, hp_n, "open", "highway_open"),
+                bridge: j_list_or_def(doc, hp_n, "bridge", "highway_bridge"),
+                tunnel_bi: j_list_or_def(doc, hp_n, "tunnel_bi", "highway_tunnel_bi"),
+                open_bi: j_list_or_def(doc, hp_n, "open_bi", "highway_open_bi"),
+                bridge_bi: j_list_or_def(doc, hp_n, "bridge_bi", "highway_bridge_bi"),
+                tunnel_bend: j_list_or_def(doc, hp_n, "tunnel_bend", "highway_tunnel_bend"),
+                open_bend: j_list_or_def(doc, hp_n, "open_bend", "highway_open_bend"),
+                bridge_bend: j_list_or_def(doc, hp_n, "bridge_bend", "highway_bridge_bend"),
+                tunnel_t: j_list_or_def(doc, hp_n, "tunnel_t", "highway_tunnel_t"),
+                open_t: j_list_or_def(doc, hp_n, "open_t", "highway_open_t"),
+                bridge_t: j_list_or_def(doc, hp_n, "bridge_t", "highway_bridge_t"),
+            }
+        }
+        let rp_n: u32 = j_field(doc, ps, "railwayparts")
+        let rwp: RailwayParts = if rp_n == NONE_U32 { railway_parts_default() } else {
+            RailwayParts {
+                station_underground: j_list_or_def(doc, rp_n, "stationunderground", "station_underground"),
+                station_open: j_list_or_def(doc, rp_n, "stationopen", "station_open"),
+                station_open_roof: j_list_or_def(doc, rp_n, "stationopenroof", "station_openroof"),
+                station_underground_stairs: j_list_or_def(doc, rp_n, "stationundergroundstairs", "station_underground_stairs"),
+                station_staircase: j_list_or_def(doc, rp_n, "stationstaircase", "station_staircase"),
+                station_staircase_surface: j_list_or_def(doc, rp_n, "stationstaircasesurface", "station_staircase_surface"),
+                rails_horizontal: j_list_or_def(doc, rp_n, "railshorizontal", "rails_horizontal"),
+                rails_horizontal_end: j_list_or_def(doc, rp_n, "railshorizontalend", "rails_horizontal_end"),
+                rails_horizontal_water: j_list_or_def(doc, rp_n, "railshorizontalwater", "rails_horizontal_water"),
+                rails_vertical: j_list_or_def(doc, rp_n, "railsvertical", "rails_vertical"),
+                rails_vertical_water: j_list_or_def(doc, rp_n, "railsverticalwater", "rails_vertical_water"),
+                rails_3split: j_list_or_def(doc, rp_n, "rails3split", "rails_3split"),
+                rails_bend: j_list_or_def(doc, rp_n, "railsbend", "rails_bend"),
+                rails_flat: j_list_or_def(doc, rp_n, "railsflat", "rails_flat"),
+                rails_down1: j_list_or_def(doc, rp_n, "railsdown1", "rails_down1"),
+                rails_down2: j_list_or_def(doc, rp_n, "railsdown2", "rails_down2"),
+            }
+        }
+        let mp_n: u32 = j_field(doc, ps, "monorailparts")
+        let mp: MonorailParts = MonorailParts {
+            both: j_str(doc, j_field(doc, mp_n, "both")) ?? "monorails_both",
+            vertical: j_str(doc, j_field(doc, mp_n, "vertical")) ?? "monorails_vertical",
+            station: j_str(doc, j_field(doc, mp_n, "station")) ?? "monorails_station",
+        }
+        let css: u32 = j_field(doc, r, "cityspheres")
+        let idx: u32 = reg.worldstyles.len().to_u32()
+        reg.worldstyle_idx.insert(id.clone(), idx)
+        reg.worldstyles.push(WorldStyleAsset {
+            id: move id,
+            outside_style: j_str(doc, j_field(doc, r, "outsidestyle")) ?? "outside",
+            bridge_support: j_char(doc, j_field(doc, r, "bridgesupport")),
+            highway_support: j_char(doc, j_field(doc, r, "highwaysupport")),
+            bridge_support_part: j_str(doc, j_field(doc, r, "bridgesupportpart")) ?? "",
+            highway_support_part: j_str(doc, j_field(doc, r, "highwaysupportpart")) ?? "",
+            rail_part_height6: max_i32(1i32, j_i32(doc, j_field(doc, set_n, "railpartheight6")) ?? 1i32),
+            railway_block: ascii_lower(ra) == "block_railway",
+            multi, scattered: move scattered,
+            highway_parts: move hp, railway_parts: move rwp, monorail_parts: move mp,
+            sphere_center_part: j_str(doc, j_field(doc, css, "centerpart")) ?? "",
+            sphere_center_offset: j_i32(doc, j_field(doc, css, "centerpartoffset")) ?? 0i32,
+            biome_mults: move bms, city_styles: move csc,
+        })
+        return true
+    }
+    if kind == "scattered" {
+        let idx: u32 = reg.scattered.len().to_u32()
+        reg.scattered_idx.insert(id.clone(), idx)
+        reg.scattered.push(ScatteredAsset {
+            id: move id,
+            buildings: j_str_or_list(doc, j_field(doc, r, "buildings")),
+            multibuilding: j_str(doc, j_field(doc, r, "multibuilding")) ?? "",
+            terrain_height: j_str(doc, j_field(doc, r, "terrainheight")) ?? "highest",
+            terrain_fix: j_str(doc, j_field(doc, r, "terrainfix")) ?? "none",
+            height_offset: j_i32(doc, j_field(doc, r, "heightoffset")) ?? 0i32,
+            rotatable: j_bool(doc, j_field(doc, r, "rotatable")) ?? false,
+            clear_highway_railing: j_bool(doc, j_field(doc, r, "clearhighwayrailing")) ?? false,
+            support_part: j_str(doc, j_field(doc, r, "supportpart")) ?? "",
+        })
+        return true
+    }
+    if kind == "stuff" {
+        reg.stuff.push(StuffAsset {
+            id: move id,
+            tags: j_str_or_list(doc, j_field(doc, r, "tags")),
+            column: j_str(doc, j_field(doc, r, "column")) ?? "",
+            min_count: max_i32(0i32, j_i32(doc, j_field(doc, r, "mincount")) ?? 1i32),
+            max_count: max_i32(1i32, j_i32(doc, j_field(doc, r, "maxcount")) ?? 2i32),
+            attempts: clamp_i32(j_i32(doc, j_field(doc, r, "attempts")) ?? 8i32, 1i32, 256i32),
+            min_height: j_i32(doc, j_field(doc, r, "minheight")),
+            max_height: j_i32(doc, j_field(doc, r, "maxheight")),
+            in_building: j_bool(doc, j_field(doc, r, "inbuilding")),
+            see_sky: j_bool(doc, j_field(doc, r, "seesky")),
+            biomes: parse_matcher(doc, j_field(doc, r, "biomes")),
+            blocks: parse_matcher(doc, j_field(doc, r, "blocks")),
+            upper_blocks: parse_matcher(doc, j_field(doc, r, "upperblocks")),
+            buildings: parse_matcher(doc, j_field(doc, r, "buildings")),
+        })
+        return true
+    }
+    if kind == "predefinedcities" {
+        let bs: Vec<PredefBuilding> = Vec.new<PredefBuilding>()
+        let ba: u32 = j_field(doc, r, "buildings")
+        let i: u64 = 0u64
+        while i < j_arr_len(doc, ba) {
+            let el: u32 = j_arr_get(doc, ba, i)
+            if j_str(doc, j_field(doc, el, "building")) is .Some(bn) {
+                bs.push(PredefBuilding {
+                    building: move bn,
+                    rel_cx: j_i32(doc, j_field(doc, el, "chunkx")) ?? 0i32,
+                    rel_cz: j_i32(doc, j_field(doc, el, "chunkz")) ?? 0i32,
+                    multi: j_bool(doc, j_field(doc, el, "multi")) ?? false,
+                    prevent_ruins: j_bool(doc, j_field(doc, el, "preventruins")) ?? false,
+                })
+            }
+            i += 1u64
+        }
+        let ss: Vec<PredefStreet> = Vec.new<PredefStreet>()
+        let sa: u32 = j_field(doc, r, "streets")
+        i = 0u64
+        while i < j_arr_len(doc, sa) {
+            let el: u32 = j_arr_get(doc, sa, i)
+            ss.push(PredefStreet {
+                rel_cx: j_i32(doc, j_field(doc, el, "chunkx")) ?? 0i32,
+                rel_cz: j_i32(doc, j_field(doc, el, "chunkz")) ?? 0i32,
+            })
+            i += 1u64
+        }
+        reg.predef_cities.push(PredefinedCityAsset {
+            id: move id,
+            dimension: j_str(doc, j_field(doc, r, "dimension")) ?? "minecraft:overworld",
+            cx: j_i32(doc, j_field(doc, r, "chunkx")) ?? 0i32,
+            cz: j_i32(doc, j_field(doc, r, "chunkz")) ?? 0i32,
+            radius: max_i32(1i32, j_i32(doc, j_field(doc, r, "radius")) ?? 100i32),
+            city_style: j_str(doc, j_field(doc, r, "citystyle")) ?? "",
+            buildings: move bs, streets: move ss,
+        })
+        return true
+    }
+    if kind == "predefinedspheres" {
+        let cx: i32 = j_i32(doc, j_field(doc, r, "chunkx")) ?? 0i32
+        let cz: i32 = j_i32(doc, j_field(doc, r, "chunkz")) ?? 0i32
+        reg.predef_spheres.push(PredefinedSphereAsset {
+            id: move id,
+            dimension: j_str(doc, j_field(doc, r, "dimension")) ?? "minecraft:overworld",
+            cx, cz,
+            center_x: j_i32(doc, j_field(doc, r, "centerx")) ?? (cx * 16i32 + 8i32),
+            center_z: j_i32(doc, j_field(doc, r, "centerz")) ?? (cz * 16i32 + 8i32),
+            radius: max_i32(1i32, j_i32(doc, j_field(doc, r, "radius")) ?? 60i32),
+        })
+        return true
+    }
+    rec_err(mut reg, "unknown asset kind '$kind'")
+    false
+}
+
+priv fn merge_citystyle_from_parent(mut reg: AssetRegistry, ci: u64, pi: u64) {
+    if ci == pi { return }
+    if reg.citystyles[ci].style.is_empty() && !reg.citystyles[pi].style.is_empty() {
+        let s: str = reg.citystyles[pi].style.clone()
+        reg.citystyles[ci].style = move s
+    }
+    if reg.citystyles[ci].stuff_tags.is_empty() && !reg.citystyles[pi].stuff_tags.is_empty() {
+        let v: Vec<str> = clone_sv(reg.citystyles[pi].stuff_tags)
+        reg.citystyles[ci].stuff_tags = move v
+    }
+    if reg.citystyles[ci].min_floors is .None { reg.citystyles[ci].min_floors = reg.citystyles[pi].min_floors }
+    if reg.citystyles[ci].max_floors is .None { reg.citystyles[ci].max_floors = reg.citystyles[pi].max_floors }
+    if reg.citystyles[ci].min_cellars is .None { reg.citystyles[ci].min_cellars = reg.citystyles[pi].min_cellars }
+    if reg.citystyles[ci].max_cellars is .None { reg.citystyles[ci].max_cellars = reg.citystyles[pi].max_cellars }
+    if reg.citystyles[ci].building_chance is .None { reg.citystyles[ci].building_chance = reg.citystyles[pi].building_chance }
+    if reg.citystyles[ci].explosion_chance is .None { reg.citystyles[ci].explosion_chance = reg.citystyles[pi].explosion_chance }
+    if reg.citystyles[ci].street_width < 0i32 { reg.citystyles[ci].street_width = reg.citystyles[pi].street_width }
+    if reg.citystyles[ci].border_char == 0u8 { reg.citystyles[ci].border_char = reg.citystyles[pi].border_char }
+    if reg.citystyles[ci].wall_char == 0u8 { reg.citystyles[ci].wall_char = reg.citystyles[pi].wall_char }
+    if reg.citystyles[ci].street_char == 0u8 { reg.citystyles[ci].street_char = reg.citystyles[pi].street_char }
+    if reg.citystyles[ci].street_base_char == 0u8 { reg.citystyles[ci].street_base_char = reg.citystyles[pi].street_base_char }
+    if reg.citystyles[ci].street_variant_char == 0u8 { reg.citystyles[ci].street_variant_char = reg.citystyles[pi].street_variant_char }
+    if reg.citystyles[ci].park_elevation_char == 0u8 { reg.citystyles[ci].park_elevation_char = reg.citystyles[pi].park_elevation_char }
+    if reg.citystyles[ci].grass_char == 0u8 { reg.citystyles[ci].grass_char = reg.citystyles[pi].grass_char }
+    if reg.citystyles[ci].corridor_roof_char == 0u8 { reg.citystyles[ci].corridor_roof_char = reg.citystyles[pi].corridor_roof_char }
+    if reg.citystyles[ci].corridor_glass_char == 0u8 { reg.citystyles[ci].corridor_glass_char = reg.citystyles[pi].corridor_glass_char }
+    if reg.citystyles[ci].glowstone_char == 0u8 { reg.citystyles[ci].glowstone_char = reg.citystyles[pi].glowstone_char }
+    if reg.citystyles[ci].ironbars_char == 0u8 { reg.citystyles[ci].ironbars_char = reg.citystyles[pi].ironbars_char }
+    if reg.citystyles[ci].leaves_char == 0u8 { reg.citystyles[ci].leaves_char = reg.citystyles[pi].leaves_char }
+    if reg.citystyles[ci].rubble_dirt_char == 0u8 { reg.citystyles[ci].rubble_dirt_char = reg.citystyles[pi].rubble_dirt_char }
+    if reg.citystyles[ci].rail_main_char == 0u8 { reg.citystyles[ci].rail_main_char = reg.citystyles[pi].rail_main_char }
+    if reg.citystyles[ci].sphere_glass_char == 0u8 { reg.citystyles[ci].sphere_glass_char = reg.citystyles[pi].sphere_glass_char }
+    if reg.citystyles[ci].sphere_border_char == 0u8 { reg.citystyles[ci].sphere_border_char = reg.citystyles[pi].sphere_border_char }
+    if reg.citystyles[ci].sphere_inner_char == 0u8 { reg.citystyles[ci].sphere_inner_char = reg.citystyles[pi].sphere_inner_char }
+    if reg.citystyles[ci].bridge_support_char == 0u8 && reg.citystyles[ci].bridge_support_part.is_empty() {
+        reg.citystyles[ci].bridge_support_char = reg.citystyles[pi].bridge_support_char
+        let s: str = reg.citystyles[pi].bridge_support_part.clone()
+        reg.citystyles[ci].bridge_support_part = move s
+    }
+    if !reg.citystyles[ci].has_street_parts && reg.citystyles[pi].has_street_parts {
+        let sp: StreetParts = street_parts_clone(reg.citystyles[pi].street_parts)
+        reg.citystyles[ci].street_parts = move sp
+        reg.citystyles[ci].has_street_parts = true
+    }
+    if !reg.citystyles[ci].has_large_parts && reg.citystyles[pi].has_large_parts {
+        let sp: StreetParts = street_parts_clone(reg.citystyles[pi].large_parts)
+        reg.citystyles[ci].large_parts = move sp
+        reg.citystyles[ci].has_large_parts = true
+    }
+    if !reg.citystyles[ci].has_tertiary_parts && reg.citystyles[pi].has_tertiary_parts {
+        let sp: StreetParts = street_parts_clone(reg.citystyles[pi].tertiary_parts)
+        reg.citystyles[ci].tertiary_parts = move sp
+        reg.citystyles[ci].has_tertiary_parts = true
+    }
+    if reg.citystyles[ci].buildings.is_empty() && !reg.citystyles[pi].buildings.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].buildings)
+        reg.citystyles[ci].buildings = move v
+    }
+    if !reg.citystyles[ci].has_multibuildings && reg.citystyles[pi].has_multibuildings {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].multibuildings)
+        reg.citystyles[ci].multibuildings = move v
+        reg.citystyles[ci].has_multibuildings = true
+    }
+    if reg.citystyles[ci].bridges.is_empty() && !reg.citystyles[pi].bridges.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].bridges)
+        reg.citystyles[ci].bridges = move v
+    }
+    if reg.citystyles[ci].large_bridges.is_empty() && !reg.citystyles[pi].large_bridges.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].large_bridges)
+        reg.citystyles[ci].large_bridges = move v
+    }
+    if reg.citystyles[ci].fronts.is_empty() && !reg.citystyles[pi].fronts.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].fronts)
+        reg.citystyles[ci].fronts = move v
+    }
+    if reg.citystyles[ci].stairs.is_empty() && !reg.citystyles[pi].stairs.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].stairs)
+        reg.citystyles[ci].stairs = move v
+    }
+    if reg.citystyles[ci].fountains.is_empty() && !reg.citystyles[pi].fountains.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].fountains)
+        reg.citystyles[ci].fountains = move v
+    }
+    if reg.citystyles[ci].parks.is_empty() && !reg.citystyles[pi].parks.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].parks)
+        reg.citystyles[ci].parks = move v
+    }
+    if reg.citystyles[ci].rail_dungeons.is_empty() && !reg.citystyles[pi].rail_dungeons.is_empty() {
+        let v: Vec<WeightedStr> = clone_ws(reg.citystyles[pi].rail_dungeons)
+        reg.citystyles[ci].rail_dungeons = move v
+    }
+}
+
+/// Resolves `CityStyle` inheritance chains, `refpalette` links, and default chars.
+pub fn assets_finalize(mut reg: AssetRegistry) {
+    // 8-pass cycle-safe inheritance flattening.
+    let pass: u32 = 0u32
+    while pass < 8u32 {
+        let i: u64 = 0u64
+        while i < reg.citystyles.len() {
+            let inh: str = reg.citystyles[i].inherit.clone()
+            if !inh.is_empty() {
+                if reg.citystyle_idx.lookup(norm_lc_id(inh)) is .Some(pi) {
+                    merge_citystyle_from_parent(mut reg, i, pi.to_u64())
+                }
+            }
+            i += 1u64
+        }
+        pass += 1u32
+    }
+    let i: u64 = 0u64
+    while i < reg.citystyles.len() {
+        if reg.citystyles[i].street_width < 0i32 { reg.citystyles[i].street_width = 8i32 }
+        if reg.citystyles[i].border_char == 0u8 { reg.citystyles[i].border_char = 'y' }
+        if reg.citystyles[i].wall_char == 0u8 { reg.citystyles[i].wall_char = 'w' }
+        if reg.citystyles[i].street_char == 0u8 { reg.citystyles[i].street_char = 'S' }
+        if reg.citystyles[i].street_base_char == 0u8 { reg.citystyles[i].street_base_char = 'b' }
+        if reg.citystyles[i].street_variant_char == 0u8 { reg.citystyles[i].street_variant_char = 'B' }
+        if reg.citystyles[i].park_elevation_char == 0u8 { reg.citystyles[i].park_elevation_char = 'x' }
+        if reg.citystyles[i].corridor_roof_char == 0u8 { reg.citystyles[i].corridor_roof_char = 'x' }
+        if reg.citystyles[i].corridor_glass_char == 0u8 { reg.citystyles[i].corridor_glass_char = '+' }
+        if reg.citystyles[i].rail_main_char == 0u8 { reg.citystyles[i].rail_main_char = 'y' }
+        if reg.citystyles[i].sphere_glass_char == 0u8 { reg.citystyles[i].sphere_glass_char = 'Z' }
+        if reg.citystyles[i].sphere_border_char == 0u8 { reg.citystyles[i].sphere_border_char = '9' }
+        if reg.citystyles[i].sphere_inner_char == 0u8 { reg.citystyles[i].sphere_inner_char = 'b' }
+        i += 1u64
+    }
+    // Resolve refpalette on parts and buildings.
+    i = 0u64
+    while i < reg.parts.len() {
+        if reg.parts[i].local_palette_idx == NONE_U32 && !reg.parts[i].ref_palette.is_empty() {
+            let key: str = norm_lc_id(reg.parts[i].ref_palette)
+            if reg.palette_idx.lookup(key) is .Some(pi) {
+                reg.parts[i].local_palette_idx = pi
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < reg.buildings.len() {
+        if reg.buildings[i].local_palette_idx == NONE_U32 && !reg.buildings[i].ref_palette.is_empty() {
+            let key: str = norm_lc_id(reg.buildings[i].ref_palette)
+            if reg.palette_idx.lookup(key) is .Some(pi) {
+                reg.buildings[i].local_palette_idx = pi
+            }
+        }
+        i += 1u64
+    }
+    reg.ready = !reg.parts.is_empty() && !reg.buildings.is_empty() && !reg.worldstyles.is_empty()
+}
+
+/// Picks a weighted string using a `u` in `[0.0, 1.0)`.
+pub fn pick_weighted(items: Vec<WeightedStr>, u: f32) -> str {
+    if items.is_empty() { return "" }
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < items.len() {
+        total += items[i].factor
+        i += 1u64
+    }
+    if total <= 0.0f32 { return items[0u64].value.clone() }
+    let r: f32 = u * total
+    i = 0u64
+    while i < items.len() {
+        r -= items[i].factor
+        if r <= 0.0f32 {
+            return items[i].value.clone()
+        }
+        i += 1u64
+    }
+    items[items.len() - 1u64].value.clone()
+}
+
+/// Evaluates a `ConditionAsset` and picks a weighted matching value (empty if none match).
+pub fn condition_pick(reg: AssetRegistry, cond_name: str, ctx: ConditionCtx, mut rng: JavaRng) -> str {
+    let .Some(ci) = reg.condition_idx.lookup(norm_lc_id(cond_name)) else { return "" }
+    let c: view ConditionAsset = reg.conditions.get_view(ci.to_u64()) ?? return ""
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < c.values.len() {
+        if cond_matches(c.values[i].cond, ctx) {
+            total += c.values[i].factor
+        }
+        i += 1u64
+    }
+    if total <= 0.0f32 { return "" }
+    let r: f32 = jrng_next_f32(mut rng) * total
+    let last: str = ""
+    i = 0u64
+    while i < c.values.len() {
+        if cond_matches(c.values[i].cond, ctx) {
+            last = c.values[i].value.clone()
+            r -= c.values[i].factor
+            if r <= 0.0f32 { return last }
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// Picks a random matching `PartRef` from `refs` using `QualityRng` (returns `""` if none match).
+pub fn building_pick_part(refs: Vec<PartRef>, ctx: ConditionCtx, mut rng: QualityRng) -> str {
+    let hits: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < refs.len() {
+        if cond_matches(refs[i].cond, ctx) {
+            hits.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    if hits.is_empty() { return "" }
+    let pick: u64 = qrng_next_int(mut rng, hits.len().to_i32()).to_u64()
+    refs[hits[pick].to_u64()].part.clone()
+}
+
+/// Looks up a part index by short or canonical name (`NONE_U32` if absent).
+pub fn find_part_idx(reg: AssetRegistry, name: str) -> u32 {
+    if name.is_empty() { return NONE_U32 }
+    reg.part_idx.lookup(norm_lc_id(name)) ?? NONE_U32
+}
+
+/// Looks up a building index by short or canonical name (`NONE_U32` if absent).
+pub fn find_building_idx(reg: AssetRegistry, name: str) -> u32 {
+    if name.is_empty() { return NONE_U32 }
+    reg.building_idx.lookup(norm_lc_id(name)) ?? NONE_U32
+}
+
+/// Looks up a worldstyle index by short or canonical name (`0` fallback if absent and non-empty, else `NONE_U32`).
+pub fn find_worldstyle_idx(reg: AssetRegistry, name: str) -> u32 {
+    if reg.worldstyles.is_empty() { return NONE_U32 }
+    if reg.worldstyle_idx.lookup(norm_lc_id(name)) is .Some(i) { return i }
+    if reg.worldstyle_idx.lookup("lostcities:standard") is .Some(i) { return i }
+    0u32
+}
+
+/// Looks up a citystyle index by short or canonical name.
+pub fn find_citystyle_idx(reg: AssetRegistry, name: str) -> u32 {
+    if reg.citystyles.is_empty() { return NONE_U32 }
+    if !name.is_empty() {
+        if reg.citystyle_idx.lookup(norm_lc_id(name)) is .Some(i) { return i }
+    }
+    if reg.citystyle_idx.lookup("lostcities:citystyle_standard") is .Some(i) { return i }
+    0u32
+}
+
+priv fn load_kind_from_host(mut reg: AssetRegistry, kind: str) -> u32 needs { marrow.Data } {
+    let prefix: str = "lostcities/$kind"
+    let empty: [u8; 0] = []
+    let need: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, prefix, ".json", mut empty)
+    if need <= 0i64 || need > 4_194_304i64 { return 0u32 }
+    let lbuf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, prefix, ".json", mut lbuf.view_of_mut())
+    if got <= 0i64 || got > need { return 0u32 }
+    let listing: str = std.text.from_utf8_slice(lbuf[0u64..got.to_u64()]) ?? ""
+    let lines: Vec<str> = listing.lines()
+    let loaded: u32 = 0u32
+    let pfx_slash: str = "lostcities/$kind/"
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if !line.is_empty() {
+            let tab_opt: Option<u64> = try { .Some(line.find("\t")?) } catch { NotFound { .. } => .None }
+            if tab_opt is .Some(tab) {
+                let res_id: str = line[0u64..tab].clone()
+                let depth_s: str = line[tab + 1u64..line.len()].trim()
+                let depth: u64 = try { std.num.parse_u64(depth_s)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }
+                let top_layer: u32 = if depth > 0u64 { (depth - 1u64).to_u32() } else { 0u32 }
+                let rneed: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, res_id, top_layer, mut empty)
+                if rneed > 0i64 && rneed <= 1_048_576i64 {
+                    let rbuf: Vec<u8> = Vec.filled<u8>(rneed.to_u64(), 0u8)
+                    let rgot: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, res_id, top_layer, mut rbuf.view_of_mut())
+                    if rgot > 0i64 && rgot <= rneed {
+                        let txt: str = std.text.from_utf8_slice(rbuf[0u64..rgot.to_u64()]) ?? ""
+                        let asset_id: str = resource_id_to_asset_id(res_id, pfx_slash)
+                        if assets_load_json(mut reg, kind, asset_id, txt) {
+                            loaded += 1u32
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    loaded
+}
+
+priv fn resource_id_to_asset_id(res_id: str, pfx_slash: str) -> str {
+    let col_opt: Option<u64> = try { .Some(res_id.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(col) = col_opt else { return res_id.clone() }
+    let ns: str = res_id[0u64..col].clone()
+    let path: str = res_id[col + 1u64..res_id.len()].clone()
+    if path.starts_with(pfx_slash) {
+        path = path[pfx_slash.len()..path.len()].clone()
+    }
+    if path.ends_with(".json") && path.len() > 5u64 {
+        path = path[0u64..path.len() - 5u64].clone()
+    }
+    "$ns:$path"
+}
+
+/// Loads all 13 stacked datapack registries from Marrow `Data` and finalizes inheritance.
+pub fn assets_load_from_host() -> AssetRegistry needs { marrow.Data } {
+    let reg: AssetRegistry = assets_new()
+    reg.revision = marrow.Data.data_revision()
+    let _ = load_kind_from_host(mut reg, "variants")
+    let _ = load_kind_from_host(mut reg, "palettes")
+    let _ = load_kind_from_host(mut reg, "conditions")
+    let _ = load_kind_from_host(mut reg, "parts")
+    let _ = load_kind_from_host(mut reg, "buildings")
+    let _ = load_kind_from_host(mut reg, "multibuildings")
+    let _ = load_kind_from_host(mut reg, "styles")
+    let _ = load_kind_from_host(mut reg, "citystyles")
+    let _ = load_kind_from_host(mut reg, "worldstyles")
+    let _ = load_kind_from_host(mut reg, "scattered")
+    let _ = load_kind_from_host(mut reg, "stuff")
+    let _ = load_kind_from_host(mut reg, "predefinedcities")
+    let _ = load_kind_from_host(mut reg, "predefinedspheres")
+    assets_finalize(mut reg)
+    reg
+}

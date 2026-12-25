@@ -1,0 +1,1088 @@
+namespace lostcities
+
+// Deterministic PRNGs, 2D simplex/Perlin noise, integer math, geometry,
+// and core coordinate/transform types for The Lost Cities.
+
+/// Standard height in blocks of one Lost Cities building floor.
+pub const FLOOR_HEIGHT: i32 = 6i32
+
+/// Base railway level offset below `ground_level` (in 6-block floor units).
+pub const BASE_RAILWAY_LEVEL_OFFSET: i32 = -3i32
+
+/// Default railway station grid spacing in chunks.
+pub const DEFAULT_RAILWAY_SPACING: i32 = 10i32
+
+/// Minimum allowed railway spacing in chunks.
+pub const MIN_RAILWAY_SPACING: i32 = 4i32
+
+/// Maximum allowed railway spacing in chunks.
+pub const MAX_RAILWAY_SPACING: i32 = 128i32
+
+/// Sentinel `u32` meaning "no index / absent".
+pub const NONE_U32: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel `u16` meaning "no index / absent".
+pub const NONE_U16: u16 = 0xFFFFu16
+
+/// Packs `(cx, cz)` chunk coordinates into a single `u64` key.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn pack_cc(cx: i32, cz: i32) -> u64 {
+    let lx: u64 = (cx.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let lz: u64 = (cz.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    lx | (lz << 32u64)
+}
+
+/// Unpacks a `u64` chunk key produced by `pack_cc` into `(cx, cz)`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn unpack_cc(k: u64) -> (i32, i32) {
+    let lx: u32 = (k & 0xFFFF_FFFFu64).to_u32()
+    let lz: u32 = ((k >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    (u32_to_i32_bits(lx), u32_to_i32_bits(lz))
+}
+
+/// Reinterprets a `u32` bit pattern as signed two's-complement `i32`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn u32_to_i32_bits(v: u32) -> i32 {
+    if v >= 0x8000_0000u32 {
+        let neg: i64 = v.to_i64() - 0x1_0000_0000i64
+        neg.to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Reinterprets a signed `i64` bit pattern as `u64`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn i64_to_u64_bits(v: i64) -> u64 {
+    if v < 0i64 {
+        let off: u64 = (v + 0x7FFF_FFFF_FFFF_FFFFi64 + 1i64).to_u64()
+        off | 0x8000_0000_0000_0000u64
+    } else {
+        v.to_u64()
+    }
+}
+
+/// Mathematical floor division for `i32` (`d > 0`).
+@budget(max_heap_allocs: 0)
+pub fn floor_div_i32(a: i32, d: i32) -> i32 {
+    if d <= 0i32 { return 0i32 }
+    let q: i32 = a / d
+    let r: i32 = a % d
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+/// Mathematical floor modulo for `i32` (`d > 0`), always in `0..d`.
+@budget(max_heap_allocs: 0)
+pub fn floor_mod_i32(a: i32, d: i32) -> i32 {
+    if d <= 0i32 { return 0i32 }
+    let r: i32 = a % d
+    if r < 0i32 { r + d } else { r }
+}
+
+/// Mathematical floor division for `i64` (`d > 0`).
+@budget(max_heap_allocs: 0)
+pub fn floor_div_i64(a: i64, d: i64) -> i64 {
+    if d <= 0i64 { return 0i64 }
+    let q: i64 = a / d
+    let r: i64 = a % d
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Mathematical floor modulo for `i64` (`d > 0`), always in `0..d`.
+@budget(max_heap_allocs: 0)
+pub fn floor_mod_i64(a: i64, d: i64) -> i64 {
+    if d <= 0i64 { return 0i64 }
+    let r: i64 = a % d
+    if r < 0i64 { r + d } else { r }
+}
+
+/// Clamps an `i32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `f32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `f64` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns the smaller of two `i32` values.
+@budget(max_heap_allocs: 0)
+pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+/// Returns the larger of two `i32` values.
+@budget(max_heap_allocs: 0)
+pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Returns the absolute value of an `i32` (saturating on `MIN`).
+@budget(max_heap_allocs: 0)
+pub fn abs_i32(a: i32) -> i32 {
+    if a == -2147483648i32 { 2147483647i32 } else if a < 0i32 { -a } else { a }
+}
+
+/// Fast `floor(x)` returning `i32` for finite `f64` values within `i32` range.
+@budget(max_heap_allocs: 0)
+pub fn fast_floor(x: f64) -> i32 {
+    let i: i32 = x.to_i32()
+    if x < i.to_f64() { i - 1i32 } else { i }
+}
+
+/// Fast `floor(x)` returning `f64`.
+@budget(max_heap_allocs: 0)
+pub fn floor_f64(x: f64) -> f64 {
+    let i: i64 = x.to_i64()
+    if x < i.to_f64() { (i - 1i64).to_f64() } else { i.to_f64() }
+}
+
+/// Deterministic Newton-Raphson square root for non-negative `f64`.
+@budget(max_heap_allocs: 0)
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0f64 { return 0.0f64 }
+    let g: f64 = if x >= 1.0f64 { x * 0.5f64 } else { 1.0f64 }
+    // Scale initial guess quickly for large inputs.
+    let s: f64 = x
+    let mult: f64 = 1.0f64
+    while s > 65536.0f64 {
+        s *= 0.0000152587890625f64
+        mult *= 256.0f64
+    }
+    while s < 0.0000152587890625f64 {
+        s *= 65536.0f64
+        mult *= 0.00390625f64
+    }
+    g = 0.5f64 * (s + 1.0f64)
+    if s > 256.0f64 { g = 32.0f64 } else if s > 16.0f64 { g = 8.0f64 } else if s < 0.0625f64 { g = 0.0625f64 }
+    let i: u32 = 0u32
+    while i < 10u32 {
+        g = 0.5f64 * (g + s / g)
+        i += 1u32
+    }
+    g * mult
+}
+
+/// SplitMix64 finalizer for deterministic order-independent hashing.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mix64(z0: u64) -> u64 {
+    let z: u64 = z0
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Stable 64-bit FNV-1a + SplitMix64 hash of a string (matches `dimensionSalt`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn stable_str_hash(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        h ^= s.byte(i).to_u64()
+        h *= 0x0000_0100_0000_01B3u64
+        i += 1u64
+    }
+    mix64(h)
+}
+
+/// Java `String.hashCode()` for dimension ID compatibility.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn java_str_hash(s: str) -> i32 {
+    let h: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = h * 31u32 + s.byte(i).to_u32()
+        i += 1u64
+    }
+    u32_to_i32_bits(h)
+}
+
+/// Maps a 64-bit hash to a uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn unit_f64(h: u64) -> f64 {
+    (h >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+/// Maps a 64-bit hash to `0..bound` (`bound > 0`).
+@budget(max_heap_allocs: 0)
+pub fn hash_mod(h: u64, bound: i32) -> i32 {
+    if bound <= 1i32 { return 0i32 }
+    (h % bound.to_u64()).to_i32()
+}
+
+/// Combines `(seed, dim_salt, version_salt, salt, a, b, c)` deterministically.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn coord_hash(seed: u64, dim_salt: u64, ver_salt: u64, salt: u64, a: i32, b: i32, c: i32) -> u64 {
+    let h: u64 = seed ^ dim_salt ^ ver_salt ^ salt
+    h = mix64(h + i64_to_u64_bits(a.to_i64()) * 0x9E37_79B9_7F4A_7C15u64)
+    h = mix64(h + i64_to_u64_bits(b.to_i64()) * 0xBF58_476D_1CE4_E5B9u64)
+    mix64(h + i64_to_u64_bits(c.to_i64()) * 0x94D0_49BB_1331_11EBu64)
+}
+
+/// Wrapping `seed + cz * mz + cx * mx` seed formula matching Java `long` math.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn chunk_seed(seed: u64, cx: i32, cz: i32, mx: u64, mz: u64) -> u64 {
+    seed + i64_to_u64_bits(cz.to_i64()) * mz + i64_to_u64_bits(cx.to_i64()) * mx
+}
+
+/// 48-bit LCG matching `java.util.Random` and Minecraft `LegacyRandomSource`.
+@derive(Copy, Eq)
+pub struct JavaRng {
+    /// Internal 48-bit scrambled state.
+    pub state: u64
+}
+
+priv const JRNG_MULT: u64 = 0x5_DEEC_E66Du64
+priv const JRNG_ADD: u64 = 0xBu64
+priv const JRNG_MASK: u64 = 0xFFFF_FFFF_FFFFu64
+
+/// Creates a `JavaRng` seeded identically to `new java.util.Random(seed)`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn jrng_new(seed: u64) -> JavaRng {
+    JavaRng { state: (seed ^ JRNG_MULT) & JRNG_MASK }
+}
+
+/// Reseeds an existing `JavaRng`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn jrng_set_seed(mut r: JavaRng, seed: u64) {
+    r.state = (seed ^ JRNG_MULT) & JRNG_MASK
+}
+
+/// Advances `JavaRng` and returns the top `bits` (`1..=32`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn jrng_next_bits(mut r: JavaRng, bits: u64) -> u32 {
+    r.state = (r.state * JRNG_MULT + JRNG_ADD) & JRNG_MASK
+    (r.state >> (48u64 - bits)).to_u32()
+}
+
+/// Returns a uniform integer in `0..bound` (returns `0` if `bound <= 1`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn jrng_next_int(mut r: JavaRng, bound: i32) -> i32 {
+    if bound <= 1i32 { return 0i32 }
+    let b: u32 = bound.to_u32()
+    if (b & (b - 1u32)) == 0u32 {
+        let v: u64 = b.to_u64() * jrng_next_bits(mut r, 31u64).to_u64()
+        return (v >> 31u64).to_i32()
+    }
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        let bits: i32 = jrng_next_bits(mut r, 31u64).to_i32()
+        let val: i32 = bits % bound
+        if bits - val + (bound - 1i32) >= 0i32 {
+            return val
+        }
+        guard += 1u32
+    }
+    0i32
+}
+
+/// Returns a uniform `f32` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn jrng_next_f32(mut r: JavaRng) -> f32 {
+    jrng_next_bits(mut r, 24u64).to_f32() / 16777216.0f32
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn jrng_next_f64(mut r: JavaRng) -> f64 {
+    let hi: u64 = jrng_next_bits(mut r, 26u64).to_u64()
+    let lo: u64 = jrng_next_bits(mut r, 27u64).to_u64()
+    ((hi << 27u64) + lo).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+/// Returns a 64-bit value from `JavaRng`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn jrng_next_u64(mut r: JavaRng) -> u64 {
+    let hi: u64 = jrng_next_bits(mut r, 32u64).to_u64()
+    let lo: u64 = jrng_next_bits(mut r, 32u64).to_u64()
+    (hi << 32u64) + lo
+}
+
+/// High-quality 64-bit PRNG matching upstream `QualityRandom` (Numerical Recipes `Ran`).
+@derive(Copy, Eq)
+pub struct QualityRng {
+    /// LCG state word.
+    pub u: u64
+    /// Xorshift state word.
+    pub v: u64
+    /// MWC state word.
+    pub w: u64
+}
+
+/// Creates a `QualityRng` seeded identically to upstream `QualityRandom(seed)`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn qrng_new(seed: u64) -> QualityRng {
+    let r: QualityRng = QualityRng {
+        u: seed ^ 4101842887655102017u64,
+        v: 4101842887655102017u64,
+        w: 1u64,
+    }
+    let _ = qrng_next_u64(mut r)
+    r.v = r.u
+    let _ = qrng_next_u64(mut r)
+    r.w = r.v
+    let _ = qrng_next_u64(mut r)
+    r
+}
+
+/// Returns the next 64-bit word from `QualityRng`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn qrng_next_u64(mut r: QualityRng) -> u64 {
+    r.u = r.u * 2862933555777941757u64 + 7046029254386353087u64
+    r.v ^= r.v >> 17u64
+    r.v ^= r.v << 31u64
+    r.v ^= r.v >> 8u64
+    r.w = 4294957665u64 * (r.w & 0xFFFF_FFFFu64) + (r.w >> 32u64)
+    let x: u64 = r.u ^ (r.u << 21u64)
+    x ^= x >> 35u64
+    x ^= x << 4u64
+    (x + r.v) ^ r.w
+}
+
+/// Returns the top `bits` (`1..=32`) from `QualityRng`.
+@budget(max_heap_allocs: 0)
+pub fn qrng_next_bits(mut r: QualityRng, bits: u64) -> u32 {
+    (qrng_next_u64(mut r) >> (64u64 - bits)).to_u32()
+}
+
+/// Returns a uniform integer in `0..bound` (returns `0` if `bound <= 1`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn qrng_next_int(mut r: QualityRng, bound: i32) -> i32 {
+    if bound <= 1i32 { return 0i32 }
+    let b: u32 = bound.to_u32()
+    if (b & (b - 1u32)) == 0u32 {
+        return ((b.to_u64() * qrng_next_bits(mut r, 31u64).to_u64()) >> 31u64).to_i32()
+    }
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        let bits: i32 = qrng_next_bits(mut r, 31u64).to_i32()
+        let val: i32 = bits % bound
+        if bits - val + (bound - 1i32) >= 0i32 {
+            return val
+        }
+        guard += 1u32
+    }
+    0i32
+}
+
+/// Returns a uniform `f32` in `[0.0, 1.0)` from `QualityRng`.
+@budget(max_heap_allocs: 0)
+pub fn qrng_next_f32(mut r: QualityRng) -> f32 {
+    qrng_next_bits(mut r, 24u64).to_f32() / 16777216.0f32
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)` from `QualityRng`.
+@budget(max_heap_allocs: 0)
+pub fn qrng_next_f64(mut r: QualityRng) -> f64 {
+    let hi: u64 = qrng_next_bits(mut r, 26u64).to_u64()
+    let lo: u64 = qrng_next_bits(mut r, 27u64).to_u64()
+    ((hi << 27u64) + lo).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+/// 2D Simplex noise octave with zero-allocation sampling.
+pub struct Simplex2d {
+    /// Random X origin offset.
+    pub xo: f64
+    /// Random Y origin offset.
+    pub yo: f64
+    /// Random Z origin offset (consumed for RNG parity).
+    pub zo: f64
+    /// 256-entry permutation table (indexed with `& 255`).
+    pub p: [u8; 256]
+}
+
+priv const SQRT3: f64 = 1.7320508075688772f64
+priv const F2: f64 = 0.3660254037844386f64
+priv const G2: f64 = 0.21132486540518713f64
+
+priv const GRAD_X: [i8; 12] = [1i8, -1i8, 1i8, -1i8, 1i8, -1i8, 1i8, -1i8, 0i8, 0i8, 0i8, 0i8]
+priv const GRAD_Y: [i8; 12] = [1i8, 1i8, -1i8, -1i8, 0i8, 0i8, 0i8, 0i8, 1i8, -1i8, 1i8, -1i8]
+
+/// Constructs a `Simplex2d` octave from `JavaRng` matching `LegacySimplexNoise` / `NoiseGeneratorSimplex`.
+pub fn simplex_new(mut rng: JavaRng) -> Simplex2d {
+    let xo: f64 = jrng_next_f64(mut rng) * 256.0f64
+    let yo: f64 = jrng_next_f64(mut rng) * 256.0f64
+    let zo: f64 = jrng_next_f64(mut rng) * 256.0f64
+    let p: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        p[i] = i.to_u8()
+        i += 1u64
+    }
+    i = 0u64
+    while i < 256u64 {
+        let j: u64 = (jrng_next_int(mut rng, (256u64 - i).to_i32())).to_u64() + i
+        let tmp: u8 = p[i]
+        p[i] = p[j]
+        p[j] = tmp
+        i += 1u64
+    }
+    Simplex2d { xo, yo, zo, p }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn simplex_perm(s: Simplex2d, i: i32) -> i32 {
+    s.p[(i & 255i32).to_u64()].to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn simplex_corner(gi: i32, x: f64, y: f64) -> f64 {
+    let t: f64 = 0.5f64 - x * x - y * y
+    if t < 0.0f64 { return 0.0f64 }
+    let t2: f64 = t * t
+    let idx: u64 = (gi % 12i32).to_u64()
+    let dot: f64 = GRAD_X[idx].to_f64() * x + GRAD_Y[idx].to_f64() * y
+    t2 * t2 * dot
+}
+
+/// Evaluates 2D simplex noise at `(x, y)` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn simplex_value(s: Simplex2d, x: f64, y: f64) -> f64 {
+    let sk: f64 = (x + y) * F2
+    let i: i32 = fast_floor(x + sk)
+    let j: i32 = fast_floor(y + sk)
+    let t: f64 = (i + j).to_f64() * G2
+    let x0: f64 = x - (i.to_f64() - t)
+    let y0: f64 = y - (j.to_f64() - t)
+    let i1: i32 = if x0 > y0 { 1i32 } else { 0i32 }
+    let j1: i32 = if x0 > y0 { 0i32 } else { 1i32 }
+    let x1: f64 = x0 - i1.to_f64() + G2
+    let y1: f64 = y0 - j1.to_f64() + G2
+    let x2: f64 = x0 - 1.0f64 + 2.0f64 * G2
+    let y2: f64 = y0 - 1.0f64 + 2.0f64 * G2
+    let ii: i32 = i & 255i32
+    let jj: i32 = j & 255i32
+    let gi0: i32 = simplex_perm(s, ii + simplex_perm(s, jj))
+    let gi1: i32 = simplex_perm(s, ii + i1 + simplex_perm(s, jj + j1))
+    let gi2: i32 = simplex_perm(s, ii + 1i32 + simplex_perm(s, jj + 1i32))
+    70.0f64 * (simplex_corner(gi0, x0, y0) + simplex_corner(gi1, x1, y1) + simplex_corner(gi2, x2, y2))
+}
+
+/// Multi-octave 2D simplex-backed Perlin noise (up to 4 octaves, matching upstream).
+pub struct Perlin4 {
+    /// Four simplex octaves.
+    pub octaves: Vec<Simplex2d>
+}
+
+/// Creates a `Perlin4` advancing one shared `JavaRng` across `levels` octaves (`NoiseGeneratorPerlin`).
+pub fn perlin_new_shared(mut rng: JavaRng, levels: u32) -> Perlin4 {
+    let octs: Vec<Simplex2d> = Vec.with_capacity<Simplex2d>(levels.to_u64())
+    let i: u32 = 0u32
+    while i < levels {
+        octs.push(simplex_new(mut rng))
+        i += 1u32
+    }
+    Perlin4 { octaves: move octs }
+}
+
+/// Creates a `Perlin4` matching upstream `PerlinNoiseGenerator14(seed, levels)` (each octave seeded with `seed`).
+pub fn perlin14_new(seed: u64, levels: u32) -> Perlin4 {
+    let octs: Vec<Simplex2d> = Vec.with_capacity<Simplex2d>(levels.to_u64())
+    let i: u32 = 0u32
+    while i < levels {
+        let r: JavaRng = jrng_new(seed)
+        octs.push(simplex_new(mut r))
+        i += 1u32
+    }
+    Perlin4 { octaves: move octs }
+}
+
+/// Evaluates `Perlin4` at `(x, z)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn perlin_value(p: Perlin4, x: f64, z: f64) -> f64 {
+    let sum: f64 = 0.0f64
+    let amp: f64 = 1.0f64
+    let i: u64 = 0u64
+    let n: u64 = p.octaves.len()
+    while i < n {
+        sum += simplex_value(p.octaves[i], x * amp, z * amp) / amp
+        amp *= 0.5f64
+        i += 1u64
+    }
+    sum
+}
+
+/// Fills a caller-owned `16x16` (`256`-element) buffer with `NoiseGeneratorPerlin.getRegion` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn perlin_region_16(p: Perlin4, mut out: [f64; 256], x0: f64, z0: f64, x_scale: f64, z_scale: f64, factor: f64) {
+    let k: u64 = 0u64
+    while k < 256u64 {
+        out[k] = 0.0f64
+        k += 1u64
+    }
+    let d1: f64 = 1.0f64
+    let d0: f64 = 1.0f64
+    let oi: u64 = 0u64
+    let n: u64 = p.octaves.len()
+    while oi < n {
+        let xs: f64 = x_scale * d0 * d1
+        let zs: f64 = z_scale * d0 * d1
+        let gain: f64 = 0.55f64 / d1
+        let ox: f64 = p.octaves[oi].xo
+        let oy: f64 = p.octaves[oi].yo
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let py: f64 = (z0 + z.to_f64()) * zs + oy
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let px: f64 = (x0 + x.to_f64()) * xs + ox
+                out[z * 16u64 + x] += simplex_value(p.octaves[oi], px, py) * gain
+                x += 1u64
+            }
+            z += 1u64
+        }
+        d0 *= factor
+        d1 *= 0.5f64
+        oi += 1u64
+    }
+}
+
+/// Evaluates `CityRarityMap` factor when `city_chance < 0`.
+@budget(max_heap_allocs: 0)
+pub fn rarity_city_factor(noise: Perlin4, cx: i32, cz: i32, scale: f64, offset: f64, inner_scale: f64) -> f32 {
+    let sc: f64 = if scale < 0.0001f64 { 0.0001f64 } else { scale }
+    let f: f64 = perlin_value(noise, cx.to_f64() / sc, cz.to_f64() / sc) * inner_scale - offset
+    if f < 0.0f64 { 0.0f32 } else { f.to_f32() }
+}
+
+/// Minimum squared distance from point `(px, py, pz)` to AABB `[x0..=x1, y0..=y1, z0..=z1]`.
+@budget(max_heap_allocs: 0)
+pub fn sq_dist_box_point(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, px: i32, py: i32, pz: i32) -> f64 {
+    let d: f64 = 0.0f64
+    if px < x0 {
+        let t: f64 = (px - x0).to_f64()
+        d += t * t
+    } else if px > x1 {
+        let t: f64 = (px - x1).to_f64()
+        d += t * t
+    }
+    if py < y0 {
+        let t: f64 = (py - y0).to_f64()
+        d += t * t
+    } else if py > y1 {
+        let t: f64 = (py - y1).to_f64()
+        d += t * t
+    }
+    if pz < z0 {
+        let t: f64 = (pz - z0).to_f64()
+        d += t * t
+    } else if pz > z1 {
+        let t: f64 = (pz - z1).to_f64()
+        d += t * t
+    }
+    d
+}
+
+/// 2D squared distance between `(x0, z0)` and `(x1, z1)` in `f64` (overflow-safe).
+@budget(max_heap_allocs: 0)
+pub fn sq_dist_2d(x0: i32, z0: i32, x1: i32, z1: i32) -> f64 {
+    let dx: f64 = (x0.to_i64() - x1.to_i64()).to_f64()
+    let dz: f64 = (z0.to_i64() - z1.to_i64()).to_f64()
+    dx * dx + dz * dz
+}
+
+/// Horizontal axis orientation (`X` or `Z`).
+@derive(Copy, Eq)
+pub enum Orient {
+    /// East-west axis.
+    X,
+    /// North-south axis.
+    Z,
+}
+
+/// Cardinal chunk-edge direction matching upstream `worldgen.lost.Direction`.
+@derive(Copy, Eq)
+pub enum Dir4 {
+    /// West (`x == 0`, `cx - 1`).
+    XMin,
+    /// East (`x == 15`, `cx + 1`).
+    XMax,
+    /// North (`z == 0`, `cz - 1`).
+    ZMin,
+    /// South (`z == 15`, `cz + 1`).
+    ZMax,
+}
+
+/// Returns the opposite `Dir4`.
+@budget(max_heap_allocs: 0)
+pub fn dir4_opposite(d: Dir4) -> Dir4 {
+    match d {
+        .XMin => .XMax,
+        .XMax => .XMin,
+        .ZMin => .ZMax,
+        .ZMax => .ZMin,
+    }
+}
+
+/// Returns the `(dx, dz)` chunk offset of `d`.
+@budget(max_heap_allocs: 0)
+pub fn dir4_step(d: Dir4) -> (i32, i32) {
+    match d {
+        .XMin => (-1i32, 0i32),
+        .XMax => (1i32, 0i32),
+        .ZMin => (0i32, -1i32),
+        .ZMax => (0i32, 1i32),
+    }
+}
+
+/// Returns the `Orient` of `d`.
+@budget(max_heap_allocs: 0)
+pub fn dir4_orient(d: Dir4) -> Orient {
+    match d {
+        .XMin => .X,
+        .XMax => .X,
+        .ZMin => .Z,
+        .ZMax => .Z,
+    }
+}
+
+/// Returns `true` when local `(x, z)` sits on edge `d` of a `16x16` chunk.
+@budget(max_heap_allocs: 0)
+pub fn dir4_at_side(d: Dir4, x: i32, z: i32) -> bool {
+    match d {
+        .XMin => x == 0i32,
+        .XMax => x == 15i32,
+        .ZMin => z == 0i32,
+        .ZMax => z == 15i32,
+    }
+}
+
+/// Returns the `Transform` rotating `XMin` to `d`.
+@budget(max_heap_allocs: 0)
+pub fn dir4_rotation(d: Dir4) -> Transform {
+    match d {
+        .XMin => .RotateNone,
+        .XMax => .Rotate180,
+        .ZMin => .Rotate90,
+        .ZMax => .Rotate270,
+    }
+}
+
+/// 2D chunk-local part transform matching all 7 upstream `Transform` variants.
+@derive(Copy, Eq)
+pub enum Transform {
+    /// Identity.
+    RotateNone,
+    /// Clockwise 90 degrees: `(15 - z, x)`.
+    Rotate90,
+    /// 180 degrees: `(15 - x, 15 - z)`.
+    Rotate180,
+    /// Counter-clockwise 90 degrees: `(z, 15 - x)`.
+    Rotate270,
+    /// Mirror across X: `(15 - x, z)`.
+    MirrorX,
+    /// Mirror across Z: `(x, 15 - z)`.
+    MirrorZ,
+    /// Transpose `(z, x)`.
+    Mirror90X,
+}
+
+/// Number of `Transform` variants (`0..7`).
+pub const TRANSFORM_COUNT: u64 = 7u64
+
+/// Converts a `Transform` to its dense LUT index `0..7`.
+@budget(max_heap_allocs: 0)
+pub fn transform_idx(t: Transform) -> u64 {
+    match t {
+        .RotateNone => 0u64,
+        .Rotate90 => 1u64,
+        .Rotate180 => 2u64,
+        .Rotate270 => 3u64,
+        .MirrorX => 4u64,
+        .MirrorZ => 5u64,
+        .Mirror90X => 6u64,
+    }
+}
+
+/// Converts a dense index `0..7` back to a `Transform`.
+@budget(max_heap_allocs: 0)
+pub fn transform_from_idx(i: u64) -> Transform {
+    match i {
+        1u64 => .Rotate90,
+        2u64 => .Rotate180,
+        3u64 => .Rotate270,
+        4u64 => .MirrorX,
+        5u64 => .MirrorZ,
+        6u64 => .Mirror90X,
+        _ => .RotateNone,
+    }
+}
+
+/// Returns the inverse `Transform`.
+@budget(max_heap_allocs: 0)
+pub fn transform_opposite(t: Transform) -> Transform {
+    match t {
+        .RotateNone => .RotateNone,
+        .Rotate90 => .Rotate270,
+        .Rotate180 => .Rotate180,
+        .Rotate270 => .Rotate90,
+        .MirrorX => .MirrorX,
+        .MirrorZ => .MirrorZ,
+        .Mirror90X => .Mirror90X,
+    }
+}
+
+/// Transforms local chunk `x` coordinate (`0..16`).
+@budget(max_heap_allocs: 0)
+pub fn transform_x(t: Transform, x: i32, z: i32) -> i32 {
+    match t {
+        .RotateNone => x,
+        .Rotate90 => 15i32 - z,
+        .Rotate180 => 15i32 - x,
+        .Rotate270 => z,
+        .MirrorX => 15i32 - x,
+        .MirrorZ => x,
+        .Mirror90X => z,
+    }
+}
+
+/// Transforms local chunk `z` coordinate (`0..16`).
+@budget(max_heap_allocs: 0)
+pub fn transform_z(t: Transform, x: i32, z: i32) -> i32 {
+    match t {
+        .RotateNone => z,
+        .Rotate90 => x,
+        .Rotate180 => 15i32 - z,
+        .Rotate270 => 15i32 - x,
+        .MirrorX => z,
+        .MirrorZ => 15i32 - z,
+        .Mirror90X => x,
+    }
+}
+
+/// Transforms a Minecraft `RailShape` name matching upstream `Transform.transform(RailShape)`.
+pub fn transform_rail_shape(t: Transform, shape: str) -> str {
+    if t == .RotateNone { return shape.clone() }
+    if shape == "north_south" {
+        if t == .Rotate90 || t == .Rotate270 || t == .Mirror90X { return "east_west" }
+        return "north_south"
+    }
+    if shape == "east_west" {
+        if t == .Rotate90 || t == .Rotate270 { return "north_south" }
+        return "east_west"
+    }
+    if shape == "ascending_east" {
+        return match t {
+            .Rotate90 => "ascending_south",
+            .Mirror90X => "ascending_north",
+            .Rotate180 => "ascending_west",
+            .Rotate270 => "ascending_north",
+            .MirrorX => "ascending_west",
+            _ => "ascending_east",
+        }
+    }
+    if shape == "ascending_west" {
+        return match t {
+            .Rotate90 => "ascending_north",
+            .Mirror90X => "ascending_south",
+            .Rotate180 => "ascending_east",
+            .Rotate270 => "ascending_south",
+            .MirrorX => "ascending_east",
+            _ => "ascending_west",
+        }
+    }
+    if shape == "ascending_north" {
+        return match t {
+            .Rotate90 => "ascending_east",
+            .Mirror90X => "ascending_west",
+            .Rotate180 => "ascending_south",
+            .Rotate270 => "ascending_west",
+            .MirrorX => "ascending_south",
+            .MirrorZ => "ascending_south",
+            _ => "ascending_north",
+        }
+    }
+    if shape == "ascending_south" {
+        return match t {
+            .Rotate90 => "ascending_west",
+            .Mirror90X => "ascending_east",
+            .Rotate180 => "ascending_north",
+            .Rotate270 => "ascending_east",
+            .MirrorX => "ascending_north",
+            .MirrorZ => "ascending_north",
+            _ => "ascending_south",
+        }
+    }
+    if shape == "south_east" {
+        return match t {
+            .Rotate90 => "south_west",
+            .Mirror90X => "north_east",
+            .Rotate180 => "north_west",
+            .Rotate270 => "north_east",
+            .MirrorX => "south_west",
+            .MirrorZ => "north_east",
+            _ => "south_east",
+        }
+    }
+    if shape == "south_west" {
+        return match t {
+            .Rotate90 => "north_west",
+            .Mirror90X => "south_east",
+            .Rotate180 => "north_east",
+            .Rotate270 => "south_east",
+            .MirrorX => "south_east",
+            .MirrorZ => "north_west",
+            _ => "south_west",
+        }
+    }
+    if shape == "north_west" {
+        return match t {
+            .Rotate90 => "north_east",
+            .Mirror90X => "south_west",
+            .Rotate180 => "south_east",
+            .Rotate270 => "south_west",
+            .MirrorX => "north_east",
+            .MirrorZ => "south_west",
+            _ => "north_west",
+        }
+    }
+    if shape == "north_east" {
+        return match t {
+            .Rotate90 => "south_east",
+            .Mirror90X => "north_west",
+            .Rotate180 => "south_west",
+            .Rotate270 => "north_west",
+            .MirrorX => "north_west",
+            .MirrorZ => "south_east",
+            _ => "north_east",
+        }
+    }
+    shape.clone()
+}
+
+/// Position of a chunk inside a `MultiBuilding` footprint (`w == 1 && h == 1` for single).
+@derive(Copy, Eq)
+pub struct MultiPos {
+    /// Offset along X from top-left chunk.
+    pub x: i32
+    /// Offset along Z from top-left chunk.
+    pub z: i32
+    /// Footprint width in chunks.
+    pub w: i32
+    /// Footprint depth in chunks.
+    pub h: i32
+}
+
+/// Single-chunk `MultiPos` constant.
+@budget(max_heap_allocs: 0)
+pub fn multi_pos_single() -> MultiPos {
+    MultiPos { x: 0i32, z: 0i32, w: 1i32, h: 1i32 }
+}
+
+/// Returns `true` when `mp` represents a single `1x1` chunk.
+@budget(max_heap_allocs: 0)
+pub fn multi_is_single(mp: MultiPos) -> bool { mp.w == 1i32 && mp.h == 1i32 }
+
+/// Returns `true` when `mp` belongs to a multi-chunk building.
+@budget(max_heap_allocs: 0)
+pub fn multi_is_multi(mp: MultiPos) -> bool { mp.w > 1i32 || mp.h > 1i32 }
+
+/// Returns `true` when `mp` is the top-left origin chunk of a multi-chunk building.
+@budget(max_heap_allocs: 0)
+pub fn multi_is_top_left(mp: MultiPos) -> bool { multi_is_multi(mp) && mp.x == 0i32 && mp.z == 0i32 }
+
+/// All 13 upstream `RailChunkType` variants.
+@derive(Copy, Eq)
+pub enum RailChunkType {
+    /// No railway in this chunk.
+    None,
+    /// Surface railway station.
+    StationSurface,
+    /// Underground railway station (with staircase to surface).
+    StationUnderground,
+    /// Surface station platform extension.
+    StationExtSurface,
+    /// Underground station platform extension.
+    StationExtUnderground,
+    /// Descending 2 levels from surface.
+    DownTwoFromSurface,
+    /// Descending 1 level from surface.
+    DownOneFromSurface,
+    /// Continuing 2-level descent underground.
+    DownFurther,
+    /// Straight east-west tunnel/track.
+    Horizontal,
+    /// Three-way split junction.
+    ThreeSplit,
+    /// Straight north-south tunnel/track.
+    Vertical,
+    /// Double bend connecting east-west and north-south lines.
+    DoubleBend,
+    /// Terminus when `railwaysCanEnd` is enabled.
+    RailsEndHere,
+}
+
+/// Returns `true` when `t` is any station or station extension.
+@budget(max_heap_allocs: 0)
+pub fn rail_is_station(t: RailChunkType) -> bool {
+    t == .StationSurface || t == .StationUnderground || t == .StationExtSurface || t == .StationExtUnderground
+}
+
+/// Returns `true` when `t` occupies the surface level.
+@budget(max_heap_allocs: 0)
+pub fn rail_is_surface(t: RailChunkType) -> bool {
+    t == .StationSurface || t == .StationExtSurface || t == .DownTwoFromSurface || t == .DownOneFromSurface
+}
+
+/// Returns a short display name for `RailChunkType`.
+pub fn rail_type_name(t: RailChunkType) -> str {
+    match t {
+        .None => "NONE",
+        .StationSurface => "STATION_SURFACE",
+        .StationUnderground => "STATION_UNDERGROUND",
+        .StationExtSurface => "STATION_EXTENSION_SURFACE",
+        .StationExtUnderground => "STATION_EXTENSION_UNDERGROUND",
+        .DownTwoFromSurface => "GOING_DOWN_TWO_FROM_SURFACE",
+        .DownOneFromSurface => "GOING_DOWN_ONE_FROM_SURFACE",
+        .DownFurther => "GOING_DOWN_FURTHER",
+        .Horizontal => "HORIZONTAL",
+        .ThreeSplit => "THREE_SPLIT",
+        .Vertical => "VERTICAL",
+        .DoubleBend => "DOUBLE_BEND",
+        .RailsEndHere => "RAILS_END_HERE",
+    }
+}
+
+/// Railway propagation direction.
+@derive(Copy, Eq)
+pub enum RailDir {
+    /// Bidirectional (station or neutral).
+    Bi,
+    /// Propagating west.
+    West,
+    /// Propagating east.
+    East,
+}
+
+/// Planned road class in `HIERARCHICAL_GRID_V1`.
+@derive(Copy, Eq)
+pub enum PlannedRoadType {
+    /// Not a planned road.
+    None,
+    /// Wide arterial road.
+    Primary,
+    /// Block-subdividing secondary road.
+    Secondary,
+    /// Short cul-de-sac / tertiary spur.
+    Tertiary,
+}
+
+/// Street chunk surface layout variant.
+@derive(Copy, Eq)
+pub enum StreetType {
+    /// Connected street part (straight/bend/T/all/end/none).
+    Normal,
+    /// Full paved plaza.
+    Full,
+    /// Grass park (optionally elevated, with park part).
+    Park,
+}
+
+/// How `generate_part` handles `minecraft:structure_void` ("hard air").
+@derive(Copy, Eq)
+pub enum HardAir {
+    /// Replace hard air with air.
+    Air,
+    /// Replace hard air with liquid below `water_level`, else air.
+    WaterLevel,
+    /// Leave the existing chunk block untouched.
+    Void,
+}
+
+/// Normalizes a bare Lost Cities asset name (`"building1"`) to `"lostcities:building1"`.
+pub fn norm_lc_id(name: str) -> str {
+    if name.is_empty() { return "" }
+    if name.contains(":") { return name.clone() }
+    "lostcities:$name"
+}
+
+/// Strips a leading `"lostcities:"` prefix for short display or matching.
+pub fn short_lc_id(name: str) -> str {
+    if name.starts_with("lostcities:") {
+        return name[11u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+/// Converts ASCII uppercase letters to lowercase.
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Converts ASCII lowercase letters to uppercase.
+pub fn ascii_upper(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Formats an `f64` cleanly with up to 4 fractional digits (trailing zeros trimmed).
+pub fn fmt_f64(v: f64) -> str {
+    let neg: bool = v < 0.0f64
+    let av: f64 = if neg { -v } else { v }
+    if av >= 1000000000.0f64 {
+        let iv: i64 = v.to_i64()
+        return "$iv"
+    }
+    let scaled: i64 = (av * 10000.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 10000i64
+    let frac: i64 = scaled % 10000i64
+    let out: str = if neg && (whole > 0i64 || frac > 0i64) { "-$whole" } else { "$whole" }
+    if frac == 0i64 {
+        out.push(".0")
+        return out
+    }
+    out.push(".")
+    if frac < 1000i64 { out.push("0") }
+    if frac < 100i64 { out.push("0") }
+    if frac < 10i64 { out.push("0") }
+    let fs: str = "$frac"
+    out.push(fs)
+    while out.len() > 2u64 && out.byte(out.len() - 1u64) == '0' && out.byte(out.len() - 2u64) != '.' {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}

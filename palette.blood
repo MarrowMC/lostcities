@@ -1,0 +1,1008 @@
+namespace lostcities
+
+// Block-state resolver (supporting partial `ns:path[k=v,...]` strings via
+// default-state property merge), O(1) zero-alloc state classification flags,
+// 7-way Transform LUT, pane/bar/fence/wall/stair auto-connection LUTs, and
+// 128-entry ASCII `CompiledPalette`.
+
+/// State flag: entry has been classified and cached.
+pub const SF_KNOWN: u16 = 1u16 << 0u16
+/// State flag: air (`air`, `cave_air`, `void_air`).
+pub const SF_AIR: u16 = 1u16 << 1u16
+/// State flag: water or lava (any fluid level, non-waterlogged pure fluid).
+pub const SF_FLUID: u16 = 1u16 << 2u16
+/// State flag: foliage / climbable / snow-layer / replaceable surface plant.
+pub const SF_FOLIAGE: u16 = 1u16 << 3u16
+/// State flag: `lostcities:easybreakable` (2.5x explosion damage).
+pub const SF_EASY_BREAK: u16 = 1u16 << 4u16
+/// State flag: `lostcities:notbreakable` (bedrock, end portal/frame/gateway).
+pub const SF_NOT_BREAK: u16 = 1u16 << 5u16
+/// State flag: `minecraft:rail` or `minecraft:powered_rail`.
+pub const SF_RAIL: u16 = 1u16 << 6u16
+/// State flag: sapling block (eligible for `GlobalTodo` tree growth).
+pub const SF_SAPLING: u16 = 1u16 << 7u16
+/// State flag: flower block (stripped when `avoid_foliage` is true).
+pub const SF_FLOWER: u16 = 1u16 << 8u16
+/// State flag: `lostcities:needspoi` block.
+pub const SF_POI: u16 = 1u16 << 9u16
+/// State flag: solid/occluding or valid attachment neighbor for panes/bars/fences/walls.
+pub const SF_ATTACH: u16 = 1u16 << 10u16
+/// State flag: full sturdy block suitable for vine attachment and standing.
+pub const SF_FULL_SOLID: u16 = 1u16 << 11u16
+/// State flag: leaves or logs (preserved above open highways).
+pub const SF_TREE: u16 = 1u16 << 12u16
+/// State flag: iron bars (cleared for roadside scattered building openings).
+pub const SF_IRON_BARS: u16 = 1u16 << 13u16
+/// State flag: `minecraft:glass_pane` / stained pane / iron bars / fence / wall.
+pub const SF_CONNECTABLE: u16 = 1u16 << 14u16
+/// State flag: `minecraft:structure_void` (hard air).
+pub const SF_HARD_AIR: u16 = 1u16 << 15u16
+
+/// Maximum dense-indexed global `BlockState` ID (`65,536` covers all vanilla `26.4.1` states).
+pub const STATE_LUT_CAP: u64 = 65536u64
+
+/// Stair shape entry for O(1) corner-stair connection.
+@derive(Copy, Eq)
+pub struct StairGroup {
+    /// Facing: `0=north, 1=east, 2=south, 3=west`.
+    pub facing: u8
+    /// Half: `0=bottom, 1=top`.
+    pub half: u8
+    /// State IDs for `[straight, inner_left, inner_right, outer_left, outer_right]`.
+    pub shapes: [u32; 5]
+}
+
+/// Connectable horizontal block group (pane/bars/fence: 16 states; wall: 32 states with `up`).
+@derive(Copy, Eq)
+pub struct ConnGroup {
+    /// `true` for `WallBlock` (`up` bit + `low`/`none` sides), `false` for `CrossCollisionBlock`.
+    pub is_wall: bool
+    /// `true` for `FenceBlock` (attaches to solid + fences, not glass panes).
+    pub is_fence: bool
+    /// `states[mask]` (bit 0=N, 1=E, 2=S, 3=W; bit 4=`up` for walls).
+    pub states: [u32; 32]
+}
+
+/// Cached block-state resolver and O(1) classification/transform/connection tables.
+pub struct StateTable {
+    /// `true` when backed by live `marrow.WorldRead`, `false` in synthetic unit-test mode.
+    pub live: bool
+    /// Whether core sentinel states and palette states have been initialized.
+    pub ready: bool
+    /// Next synthetic state ID in unit-test mode.
+    pub next_synth: u32
+    /// Count of unresolved blockstate strings (must be `0` on valid `26.4.1` assets).
+    pub missing_count: u32
+    /// First unresolved blockstate string (for diagnostics).
+    pub first_missing: str
+    /// Raw/partial blockstate string -> resolved `state_id`.
+    pub by_name: Map<str, u32>
+    /// Base block ID name -> canonical default state string (for partial property merge).
+    pub default_canon: Map<str, str>
+    /// Per-state `SF_*` flags indexed by `state_id` (`< STATE_LUT_CAP`).
+    pub flags: Vec<u16>
+    /// `state_id` -> dense transform slot (`NONE_U16` = identity).
+    pub xform_slot: Vec<u16>
+    /// Flat `slot * 7 + transform_idx` -> transformed `state_id`.
+    pub xform_lut: Vec<u32>
+    /// `state_id` -> `ConnGroup` index (`NONE_U16` = not connectable).
+    pub conn_slot: Vec<u16>
+    /// Connectable pane/bar/fence/wall groups.
+    pub conn_groups: Vec<ConnGroup>
+    /// Base block name -> `ConnGroup` index.
+    pub conn_by_base: Map<str, u16>
+    /// `state_id` -> `StairGroup` index (`NONE_U16` = not a stair).
+    pub stair_slot: Vec<u16>
+    /// Stair groups.
+    pub stair_groups: Vec<StairGroup>
+    /// Cached base-name map for `Stuff` block matchers (only populated for palette/seen states).
+    pub id_to_base: Map<u32, str>
+    /// Core states.
+    pub air: u32
+    /// `minecraft:structure_void`.
+    pub hard_air: u32
+    /// `minecraft:stone`.
+    pub stone: u32
+    /// `minecraft:water`.
+    pub water: u32
+    /// `minecraft:bedrock`.
+    pub bedrock: u32
+    /// `minecraft:dirt`.
+    pub dirt: u32
+    /// `minecraft:grass_block`.
+    pub grass_block: u32
+    /// `minecraft:cobblestone`.
+    pub cobblestone: u32
+    /// `minecraft:glowstone`.
+    pub glowstone: u32
+    /// `minecraft:iron_bars`.
+    pub iron_bars: u32
+    /// `minecraft:rail[shape=east_west]`.
+    pub rail_x: u32
+    /// `minecraft:rail[shape=north_south]`.
+    pub rail_z: u32
+    /// `minecraft:torch`.
+    pub torch: u32
+    /// `minecraft:wall_torch` `[north, east, south, west]`.
+    pub wall_torch: [u32; 4]
+    /// `minecraft:vine` `[north, east, south, west]`.
+    pub vine: [u32; 4]
+    /// Persistent leaf states `[oak, jungle, spruce]`.
+    pub leaves: [u32; 3]
+    /// Default rubble dirt states `[mossy_stone_bricks, mossy_cobblestone, moss_block]`.
+    pub rubble_dirt: [u32; 3]
+    /// 7 door types * 2 halves * 2 hinges * 4 facings (`((kind*2 + upper)*2 + left)*4 + facing`).
+    pub doors: Vec<u32>
+}
+
+/// Creates an empty `StateTable` (live or synthetic).
+pub fn state_table_new(live: bool) -> StateTable {
+    StateTable {
+        live, ready: false, next_synth: 1u32, missing_count: 0u32, first_missing: "",
+        by_name: Map.new<str, u32>(),
+        default_canon: Map.new<str, str>(),
+        flags: Vec.filled<u16>(STATE_LUT_CAP, 0u16),
+        xform_slot: Vec.filled<u16>(STATE_LUT_CAP, NONE_U16),
+        xform_lut: Vec.new<u32>(),
+        conn_slot: Vec.filled<u16>(STATE_LUT_CAP, NONE_U16),
+        conn_groups: Vec.new<ConnGroup>(),
+        conn_by_base: Map.new<str, u16>(),
+        stair_slot: Vec.filled<u16>(STATE_LUT_CAP, NONE_U16),
+        stair_groups: Vec.new<StairGroup>(),
+        id_to_base: Map.new<u32, str>(),
+        air: 0u32, hard_air: 0u32, stone: 0u32, water: 0u32, bedrock: 0u32,
+        dirt: 0u32, grass_block: 0u32, cobblestone: 0u32, glowstone: 0u32, iron_bars: 0u32,
+        rail_x: 0u32, rail_z: 0u32, torch: 0u32,
+        wall_torch: [0u32; 4], vine: [0u32; 4], leaves: [0u32; 3], rubble_dirt: [0u32; 3],
+        doors: Vec.filled<u32>(112u64, 0u32),
+    }
+}
+
+/// Extracts the base block name (`"minecraft:oak_stairs"`) from a blockstate string.
+pub fn state_base_name(spec: str) -> str {
+    let lb: Option<u64> = try { .Some(spec.find("[")?) } catch { NotFound { .. } => .None }
+    if lb is .Some(i) { spec[0u64..i].clone() } else { spec.clone() }
+}
+
+/// Extracts property `prop` value from `ns:path[k=v,...]`, or `""` if absent.
+pub fn state_get_prop(spec: str, prop: str) -> str {
+    let lb_o: Option<u64> = try { .Some(spec.find("[")?) } catch { NotFound { .. } => .None }
+    let .Some(lb) = lb_o else { return "" }
+    if spec.len() < lb + 2u64 || spec.byte(spec.len() - 1u64) != ']' { return "" }
+    let inner: str = spec[lb + 1u64..spec.len() - 1u64].clone()
+    let parts: Vec<str> = inner.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let kv: str = parts[i].trim()
+        let eq_o: Option<u64> = try { .Some(kv.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_o is .Some(eq) {
+            if kv[0u64..eq] == prop {
+                return kv[eq + 1u64..kv.len()].clone()
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Merges partial `k=v` overrides from `partial` onto a canonical full default state string `def_canon`.
+/// Preserves `def_canon`'s sorted property key order so `WorldRead.block_state_id` matches directly.
+pub fn merge_state_props(def_canon: str, partial: str) -> str {
+    let dlb_o: Option<u64> = try { .Some(def_canon.find("[")?) } catch { NotFound { .. } => .None }
+    let .Some(dlb) = dlb_o else { return def_canon.clone() }
+    let plb_o: Option<u64> = try { .Some(partial.find("[")?) } catch { NotFound { .. } => .None }
+    let .Some(plb) = plb_o else { return def_canon.clone() }
+    if def_canon.len() < dlb + 2u64 || partial.len() < plb + 2u64 { return partial.clone() }
+    let base: str = def_canon[0u64..dlb].clone()
+    let d_inner: str = def_canon[dlb + 1u64..def_canon.len() - 1u64].clone()
+    let p_inner: str = partial[plb + 1u64..partial.len() - 1u64].clone()
+    let d_parts: Vec<str> = d_inner.split(",")
+    let p_parts: Vec<str> = p_inner.split(",")
+    let pk: Vec<str> = Vec.new<str>()
+    let pv: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < p_parts.len() {
+        let kv: str = p_parts[i].trim()
+        let eq_o: Option<u64> = try { .Some(kv.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_o is .Some(eq) {
+            pk.push(kv[0u64..eq].trim())
+            pv.push(kv[eq + 1u64..kv.len()].trim())
+        }
+        i += 1u64
+    }
+    let out: str = "$base["
+    i = 0u64
+    while i < d_parts.len() {
+        if i > 0u64 { out.push(",") }
+        let kv: str = d_parts[i].trim()
+        let eq_o: Option<u64> = try { .Some(kv.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_o is .Some(eq) {
+            let k: str = kv[0u64..eq].clone()
+            let v: str = kv[eq + 1u64..kv.len()].clone()
+            let j: u64 = 0u64
+            while j < pk.len() {
+                if pk[j] == k {
+                    v = pv[j].clone()
+                }
+                j += 1u64
+            }
+            out.push(k)
+            out.push("=")
+            out.push(v)
+        }
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// Classifies a block's `SF_*` flags from its base name and optional `marrow.BlockFacts.flags`.
+pub fn classify_block_flags(base: str, bf: u32, has_bf: bool) -> u16 {
+    let f: u16 = SF_KNOWN
+    if base == "minecraft:air" || base == "minecraft:cave_air" || base == "minecraft:void_air" {
+        return f | SF_AIR | SF_FOLIAGE
+    }
+    if base == "minecraft:structure_void" {
+        return f | SF_HARD_AIR
+    }
+    if base == "minecraft:water" || base == "minecraft:lava" || base == "minecraft:bubble_column" {
+        return f | SF_FLUID | SF_FOLIAGE
+    }
+    if base == "minecraft:bedrock" || base == "minecraft:end_portal" || base == "minecraft:end_portal_frame" || base == "minecraft:end_gateway" {
+        f |= SF_NOT_BREAK
+    }
+    if base == "minecraft:rail" || base == "minecraft:powered_rail" {
+        f |= SF_RAIL
+    }
+    if base.ends_with("_sapling") || base == "minecraft:mangrove_propagule" {
+        f |= SF_SAPLING | SF_FOLIAGE | SF_EASY_BREAK
+    }
+    if base == "minecraft:poppy" || base == "minecraft:dandelion" || base == "minecraft:blue_orchid"
+        || base == "minecraft:allium" || base == "minecraft:azure_bluet" || base.ends_with("_tulip")
+        || base == "minecraft:oxeye_daisy" || base == "minecraft:cornflower" || base == "minecraft:lily_of_the_valley"
+        || base == "minecraft:sunflower" || base == "minecraft:lilac" || base == "minecraft:rose_bush"
+        || base == "minecraft:peony" || base == "minecraft:wildflowers" || base == "minecraft:leaf_litter"
+        || base == "minecraft:bush" || base == "minecraft:firefly_bush" || base == "minecraft:cactus_flower"
+        || base == "minecraft:open_eyeblossom" || base == "minecraft:closed_eyeblossom" {
+        f |= SF_FLOWER | SF_FOLIAGE | SF_EASY_BREAK
+    }
+    let is_leaf: bool = base.ends_with("_leaves")
+    let is_log: bool = base.ends_with("_log") || base.ends_with("_wood") || base.ends_with("_stem") || base.ends_with("_hyphae") || base == "minecraft:mangrove_roots"
+    if is_leaf || is_log {
+        f |= SF_TREE | SF_FOLIAGE
+    }
+    if is_leaf || base == "minecraft:short_grass" || base == "minecraft:tall_grass" || base == "minecraft:fern"
+        || base == "minecraft:large_fern" || base == "minecraft:dead_bush" || base == "minecraft:vine"
+        || base == "minecraft:snow" || base == "minecraft:sugar_cane" || base == "minecraft:cactus"
+        || base == "minecraft:bamboo" || base == "minecraft:kelp" || base == "minecraft:kelp_plant"
+        || base == "minecraft:seagrass" || base == "minecraft:tall_seagrass" || base == "minecraft:lily_pad"
+        || base == "minecraft:sweet_berry_bush" || base == "minecraft:brown_mushroom" || base == "minecraft:red_mushroom"
+        || base == "minecraft:glow_lichen" || base == "minecraft:moss_carpet" || base == "minecraft:pale_moss_carpet"
+        || base == "minecraft:pale_hanging_moss" || base == "minecraft:short_dry_grass" || base == "minecraft:tall_dry_grass"
+        || base.ends_with("_coral") || base.ends_with("_coral_fan") || base == "minecraft:pink_petals" {
+        f |= SF_FOLIAGE | SF_EASY_BREAK
+    }
+    let is_pane: bool = base.ends_with("glass_pane") || base == "minecraft:iron_bars"
+    let is_fence: bool = base.ends_with("_fence")
+    let is_wall: bool = base.ends_with("_wall")
+    if base == "minecraft:iron_bars" { f |= SF_IRON_BARS }
+    if is_pane || is_fence || is_wall {
+        f |= SF_CONNECTABLE | SF_ATTACH
+    }
+    if base.contains("glass") || base.ends_with("_wool") || base.ends_with("_carpet") || base.ends_with("_planks")
+        || base.ends_with("_torch") || base == "minecraft:torch" || base == "minecraft:cobweb"
+        || base == "minecraft:bookshelf" || base == "minecraft:glowstone" || base.ends_with("_door")
+        || base.ends_with("_trapdoor") || base.ends_with("_fence") || base == "minecraft:ladder"
+        || base.ends_with("_ice") || base == "minecraft:ice" || base == "minecraft:dirt"
+        || base == "minecraft:grass_block" || base == "minecraft:sand" || base == "minecraft:gravel"
+        || base == "minecraft:clay" || base == "minecraft:moss_block" {
+        f |= SF_EASY_BREAK
+    }
+    if base == "minecraft:brewing_stand" || base == "minecraft:cauldron" || base == "minecraft:barrel"
+        || base == "minecraft:blast_furnace" || base == "minecraft:smoker" || base == "minecraft:composter"
+        || base == "minecraft:fletching_table" || base == "minecraft:lectern" || base == "minecraft:stonecutter"
+        || base == "minecraft:loom" || base == "minecraft:smithing_table" || base == "minecraft:grindstone" {
+        f |= SF_POI
+    }
+    if has_bf {
+        if (bf & marrow.BLOCK_AIR) != 0u32 { return SF_KNOWN | SF_AIR | SF_FOLIAGE }
+        if (bf & marrow.BLOCK_FULL_CUBE) != 0u32 && (bf & marrow.BLOCK_OCCLUDES) != 0u32 {
+            f |= SF_FULL_SOLID | SF_ATTACH
+        } else if (bf & marrow.BLOCK_OCCLUDES) != 0u32 {
+            f |= SF_ATTACH
+        } else if (bf & marrow.BLOCK_FULL_CUBE) != 0u32 && (bf & marrow.BLOCK_CONNECT_EXCEPTION) == 0u32 {
+            f |= SF_ATTACH
+        }
+        if base.ends_with("glass") && !base.ends_with("glass_pane") {
+            f |= SF_ATTACH
+        }
+    } else {
+        // Synthetic test-mode classification.
+        let non_solid: bool = (f & (SF_FOLIAGE | SF_RAIL | SF_CONNECTABLE)) != 0u16
+            || base.ends_with("_stairs") || base.ends_with("_slab") || base.ends_with("_door")
+            || base.ends_with("_trapdoor") || base.ends_with("_torch") || base == "minecraft:torch"
+            || base == "minecraft:ladder" || base == "minecraft:chest" || base == "minecraft:cobweb"
+            || base == "minecraft:lever" || base.ends_with("_pressure_plate") || base.ends_with("_chain")
+            || base == "minecraft:potted_cactus" || base == "minecraft:anvil" || base == "minecraft:brewing_stand"
+        if !non_solid {
+            f |= SF_ATTACH
+            if !base.contains("glass") { f |= SF_FULL_SOLID }
+        }
+    }
+    f
+}
+
+priv fn read_state_name_live(sid: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n > 512i64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+/// Ensures `sid` has cached `SF_*` flags in `st` (live mode).
+pub fn st_ensure_classified_live(mut st: StateTable, sid: u32) needs { marrow.WorldRead } {
+    if sid.to_u64() >= STATE_LUT_CAP { return }
+    if (st.flags[sid.to_u64()] & SF_KNOWN) != 0u16 { return }
+    let s_in: [u32; 1] = [sid]
+    let f_out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got: u32 = marrow.WorldRead.block_facts(s_in, mut f_out)
+    let bf: u32 = if got == 1u32 { f_out[0u64].flags } else { 0u32 }
+    let canon: str = read_state_name_live(sid)
+    let base: str = state_base_name(canon)
+    let fl: u16 = classify_block_flags(base, bf, got == 1u32)
+    st.flags[sid.to_u64()] = fl
+    if !base.is_empty() && st.id_to_base.len() < 4096u64 {
+        st.id_to_base.insert(sid, move base)
+    }
+}
+
+priv fn resolve_raw_live(mut st: StateTable, spec: str) -> Option<u32> needs { marrow.WorldRead } {
+    if st.by_name.lookup(spec) is .Some(id) { return .Some(id) }
+    if marrow.WorldRead.block_state_id(spec) is .Some(id) {
+        st.by_name.insert(spec.clone(), id)
+        st_ensure_classified_live(mut st, id)
+        return .Some(id)
+    }
+    if spec.contains("[") {
+        let base: str = state_base_name(spec)
+        let def_c: str = ""
+        if st.default_canon.lookup(base) is .Some(dc) {
+            def_c = dc
+        } else if marrow.WorldRead.block_state_id(base) is .Some(def_id) {
+            def_c = read_state_name_live(def_id)
+            if !def_c.is_empty() {
+                st.default_canon.insert(base.clone(), def_c.clone())
+            }
+        }
+        if !def_c.is_empty() {
+            let merged: str = merge_state_props(def_c, spec)
+            if marrow.WorldRead.block_state_id(merged) is .Some(id) {
+                st.by_name.insert(spec.clone(), id)
+                st_ensure_classified_live(mut st, id)
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn register_conn_group_live(mut st: StateTable, base: str) needs { marrow.WorldRead } {
+    if st.conn_by_base.contains(base) { return }
+    let is_pane: bool = base.ends_with("glass_pane") || base == "minecraft:iron_bars"
+    let is_fence: bool = base.ends_with("_fence")
+    let is_wall: bool = base.ends_with("_wall")
+    if !is_pane && !is_fence && !is_wall { return }
+    if st.conn_groups.len() >= 1024u64 { return }
+    let states: [u32; 32] = [0u32; 32]
+    let gidx: u16 = st.conn_groups.len().to_u16()
+    let count: u64 = if is_wall { 32u64 } else { 16u64 }
+    let m: u64 = 0u64
+    while m < count {
+        let n: bool = (m & 1u64) != 0u64
+        let e: bool = (m & 2u64) != 0u64
+        let s: bool = (m & 4u64) != 0u64
+        let w: bool = (m & 8u64) != 0u64
+        let spec: str = if is_wall {
+            let up: bool = (m & 16u64) != 0u64
+            let ns: str = if n { "low" } else { "none" }
+            let es: str = if e { "low" } else { "none" }
+            let ss: str = if s { "low" } else { "none" }
+            let ws: str = if w { "low" } else { "none" }
+            let us: str = if up { "true" } else { "false" }
+            "$base[east=$es,north=$ns,south=$ss,up=$us,waterlogged=false,west=$ws]"
+        } else {
+            let ns: str = if n { "true" } else { "false" }
+            let es: str = if e { "true" } else { "false" }
+            let ss: str = if s { "true" } else { "false" }
+            let ws: str = if w { "true" } else { "false" }
+            "$base[east=$es,north=$ns,south=$ss,waterlogged=false,west=$ws]"
+        }
+        if resolve_raw_live(mut st, spec) is .Some(sid) {
+            states[m] = sid
+            if sid.to_u64() < STATE_LUT_CAP {
+                st.conn_slot[sid.to_u64()] = gidx
+            }
+        }
+        m += 1u64
+    }
+    st.conn_groups.push(ConnGroup { is_wall, is_fence, states })
+    st.conn_by_base.insert(base.clone(), gidx)
+}
+
+priv fn register_stair_live(mut st: StateTable, sid: u32, canon: str, base: str) needs { marrow.WorldRead } {
+    if !base.ends_with("_stairs") { return }
+    if sid.to_u64() >= STATE_LUT_CAP || st.stair_slot[sid.to_u64()] != NONE_U16 { return }
+    if st.stair_groups.len() >= 2048u64 { return }
+    let fs: str = state_get_prop(canon, "facing")
+    let hs: str = state_get_prop(canon, "half")
+    if fs.is_empty() || hs.is_empty() { return }
+    let facing: u8 = if fs == "north" { 0u8 } else if fs == "east" { 1u8 } else if fs == "south" { 2u8 } else { 3u8 }
+    let half: u8 = if hs == "top" { 1u8 } else { 0u8 }
+    let names: [str; 5] = ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]
+    let shapes: [u32; 5] = [sid; 5]
+    let gidx: u16 = st.stair_groups.len().to_u16()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let sh: str = names[i]
+        let spec: str = "$base[facing=$fs,half=$hs,shape=$sh,waterlogged=false]"
+        if resolve_raw_live(mut st, spec) is .Some(ss) {
+            shapes[i] = ss
+            if ss.to_u64() < STATE_LUT_CAP {
+                st.stair_slot[ss.to_u64()] = gidx
+            }
+        }
+        i += 1u64
+    }
+    st.stair_groups.push(StairGroup { facing, half, shapes })
+}
+
+priv fn is_rotatable_base(base: str, canon: str) -> bool {
+    if base.ends_with("_stairs") || base.ends_with("_door") || base.ends_with("_trapdoor")
+        || base == "minecraft:ladder" || base == "minecraft:chest" || base == "minecraft:trapped_chest"
+        || base == "minecraft:barrel" || base == "minecraft:furnace" || base == "minecraft:anvil"
+        || base == "minecraft:lever" || base.ends_with("_wall_torch") || base.ends_with("_button")
+        || base.ends_with("_sign") || base.ends_with("_pillar") || base.ends_with("_log") {
+        return true
+    }
+    canon.contains("facing=") || canon.contains("axis=")
+}
+
+priv fn register_xform_live(mut st: StateTable, sid: u32) needs { marrow.WorldRead } {
+    if sid.to_u64() >= STATE_LUT_CAP || st.xform_slot[sid.to_u64()] != NONE_U16 { return }
+    let canon: str = read_state_name_live(sid)
+    if canon.is_empty() { return }
+    let base: str = state_base_name(canon)
+    register_conn_group_live(mut st, base)
+    register_stair_live(mut st, sid, canon, base)
+    let is_rail: bool = base == "minecraft:rail" || base == "minecraft:powered_rail"
+    if !is_rail && !is_rotatable_base(base, canon) { return }
+    let slot: u16 = (st.xform_lut.len() / TRANSFORM_COUNT).to_u16()
+    if slot >= 65000u16 { return }
+    let ti: u64 = 0u64
+    while ti < TRANSFORM_COUNT {
+        let tr: Transform = transform_from_idx(ti)
+        let out_id: u32 = sid
+        if tr != .RotateNone {
+            if is_rail {
+                let sh: str = state_get_prop(canon, "shape")
+                let nsh: str = transform_rail_shape(tr, sh)
+                let merged: str = merge_state_props(canon, "$base[shape=$nsh]")
+                out_id = resolve_raw_live(mut st, merged) ?? sid
+            } else {
+                let rot: u8 = match tr {
+                    .RotateNone => marrow.BLOCK_ROT_NONE,
+                    .Rotate90 => marrow.BLOCK_ROT_CW_90,
+                    .Rotate180 => marrow.BLOCK_ROT_CW_180,
+                    .Rotate270 => marrow.BLOCK_ROT_CCW_90,
+                    .MirrorX => marrow.BLOCK_ROT_CW_180,
+                    .MirrorZ => marrow.BLOCK_ROT_CW_180,
+                    .Mirror90X => marrow.BLOCK_ROT_CW_90,
+                }
+                let tr_id: u32 = marrow.WorldRead.block_state_transform(sid, rot, marrow.BLOCK_MIRROR_NONE)
+                if tr_id != 0u32 {
+                    out_id = tr_id
+                    st_ensure_classified_live(mut st, out_id)
+                    if base.ends_with("_stairs") {
+                        let tc: str = read_state_name_live(out_id)
+                        register_stair_live(mut st, out_id, tc, base)
+                    }
+                }
+            }
+        }
+        st.xform_lut.push(out_id)
+        ti += 1u64
+    }
+    st.xform_slot[sid.to_u64()] = slot
+}
+
+/// Resolves a blockstate string in live mode (recording missing states instead of silently faking).
+pub fn st_resolve_live(mut st: StateTable, spec: str) -> u32 needs { marrow.WorldRead } {
+    let t: str = spec.trim()
+    if t.is_empty() { return st.air }
+    if resolve_raw_live(mut st, t) is .Some(sid) {
+        register_xform_live(mut st, sid)
+        return sid
+    }
+    st.missing_count += 1u32
+    if st.first_missing.is_empty() {
+        st.first_missing = t.clone()
+    }
+    st.air
+}
+
+/// Resolves a blockstate string in deterministic synthetic mode (for unit tests without a live JVM).
+pub fn st_resolve_synth(mut st: StateTable, spec: str) -> u32 {
+    let t: str = spec.trim()
+    if t.is_empty() || t == "minecraft:air" { return 0u32 }
+    if st.by_name.lookup(t) is .Some(id) { return id }
+    let id: u32 = st.next_synth
+    st.next_synth += 1u32
+    let base: str = state_base_name(t)
+    if id.to_u64() < STATE_LUT_CAP {
+        st.flags[id.to_u64()] = classify_block_flags(base, 0u32, false)
+    }
+    st.by_name.insert(t.clone(), id)
+    st.id_to_base.insert(id, move base)
+    id
+}
+
+/// Looks up an already-resolved blockstate string (pure, no service effects; returns `st.air` if absent).
+pub fn st_lookup(st: StateTable, spec: str) -> u32 {
+    let t: str = spec.trim()
+    if t.is_empty() { return st.air }
+    st.by_name.lookup(t) ?? st.air
+}
+
+/// Initializes core sentinel states and pre-resolves every blockstate in `reg` (live mode).
+pub fn st_init_live(mut st: StateTable, reg: AssetRegistry) needs { marrow.WorldRead } {
+    st.live = true
+    st.air = st_resolve_live(mut st, "minecraft:air")
+    st.hard_air = st_resolve_live(mut st, "minecraft:structure_void")
+    st.stone = st_resolve_live(mut st, "minecraft:stone")
+    st.water = st_resolve_live(mut st, "minecraft:water")
+    st.bedrock = st_resolve_live(mut st, "minecraft:bedrock")
+    st.dirt = st_resolve_live(mut st, "minecraft:dirt")
+    st.grass_block = st_resolve_live(mut st, "minecraft:grass_block")
+    st.cobblestone = st_resolve_live(mut st, "minecraft:cobblestone")
+    st.glowstone = st_resolve_live(mut st, "minecraft:glowstone")
+    st.iron_bars = st_resolve_live(mut st, "minecraft:iron_bars")
+    st.rail_x = st_resolve_live(mut st, "minecraft:rail[shape=east_west]")
+    st.rail_z = st_resolve_live(mut st, "minecraft:rail[shape=north_south]")
+    st.torch = st_resolve_live(mut st, "minecraft:torch")
+    st.wall_torch[0u64] = st_resolve_live(mut st, "minecraft:wall_torch[facing=north]")
+    st.wall_torch[1u64] = st_resolve_live(mut st, "minecraft:wall_torch[facing=east]")
+    st.wall_torch[2u64] = st_resolve_live(mut st, "minecraft:wall_torch[facing=south]")
+    st.wall_torch[3u64] = st_resolve_live(mut st, "minecraft:wall_torch[facing=west]")
+    st.vine[0u64] = st_resolve_live(mut st, "minecraft:vine[north=true]")
+    st.vine[1u64] = st_resolve_live(mut st, "minecraft:vine[east=true]")
+    st.vine[2u64] = st_resolve_live(mut st, "minecraft:vine[south=true]")
+    st.vine[3u64] = st_resolve_live(mut st, "minecraft:vine[west=true]")
+    st.leaves[0u64] = st_resolve_live(mut st, "minecraft:oak_leaves[persistent=true]")
+    st.leaves[1u64] = st_resolve_live(mut st, "minecraft:jungle_leaves[persistent=true]")
+    st.leaves[2u64] = st_resolve_live(mut st, "minecraft:spruce_leaves[persistent=true]")
+    st.rubble_dirt[0u64] = st_resolve_live(mut st, "minecraft:mossy_stone_bricks")
+    st.rubble_dirt[1u64] = st_resolve_live(mut st, "minecraft:mossy_cobblestone")
+    st.rubble_dirt[2u64] = st_resolve_live(mut st, "minecraft:moss_block")
+    let dnames: [str; 7] = [
+        "minecraft:birch_door", "minecraft:acacia_door", "minecraft:dark_oak_door",
+        "minecraft:spruce_door", "minecraft:oak_door", "minecraft:jungle_door", "minecraft:iron_door",
+    ]
+    let fnames: [str; 4] = ["north", "east", "south", "west"]
+    let dk: u64 = 0u64
+    while dk < 7u64 {
+        let up: u64 = 0u64
+        while up < 2u64 {
+            let lf: u64 = 0u64
+            while lf < 2u64 {
+                let fc: u64 = 0u64
+                while fc < 4u64 {
+                    let dn: str = dnames[dk]
+                    let hs: str = if up == 1u64 { "upper" } else { "lower" }
+                    let hg: str = if lf == 1u64 { "left" } else { "right" }
+                    let fnm: str = fnames[fc]
+                    let sid: u32 = st_resolve_live(mut st, "$dn[facing=$fnm,half=$hs,hinge=$hg,open=false,powered=false]")
+                    st.doors[((dk * 2u64 + up) * 2u64 + lf) * 4u64 + fc] = sid
+                    fc += 1u64
+                }
+                lf += 1u64
+            }
+            up += 1u64
+        }
+        dk += 1u64
+    }
+    // Pre-resolve every variant and palette entry once (so chunk gen is pure & zero-FFM!).
+    let vi: u64 = 0u64
+    while vi < reg.variants.len() {
+        let bi: u64 = 0u64
+        while bi < reg.variants[vi].blocks.len() {
+            let _ = st_resolve_live(mut st, reg.variants[vi].blocks[bi].block)
+            bi += 1u64
+        }
+        vi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < reg.palettes.len() {
+        let ei: u64 = 0u64
+        while ei < reg.palettes[pi].entries.len() {
+            let e: view PaletteEntry = reg.palettes[pi].entries.get_view(ei) ?? break
+            if !e.block.is_empty() { let _ = st_resolve_live(mut st, e.block) }
+            if !e.damaged.is_empty() { let _ = st_resolve_live(mut st, e.damaged) }
+            let bi: u64 = 0u64
+            while bi < e.blocks.len() {
+                let _ = st_resolve_live(mut st, e.blocks[bi].block)
+                bi += 1u64
+            }
+            ei += 1u64
+        }
+        pi += 1u64
+    }
+    st.ready = true
+}
+
+/// Initializes core sentinel states and all `reg` blockstates in synthetic unit-test mode.
+pub fn st_init_synth(mut st: StateTable, reg: AssetRegistry) {
+    st.live = false
+    st.flags[0u64] = SF_KNOWN | SF_AIR | SF_FOLIAGE
+    st.by_name.insert("minecraft:air", 0u32)
+    st.id_to_base.insert(0u32, "minecraft:air")
+    st.air = 0u32
+    st.hard_air = st_resolve_synth(mut st, "minecraft:structure_void")
+    st.stone = st_resolve_synth(mut st, "minecraft:stone")
+    st.water = st_resolve_synth(mut st, "minecraft:water")
+    st.bedrock = st_resolve_synth(mut st, "minecraft:bedrock")
+    st.dirt = st_resolve_synth(mut st, "minecraft:dirt")
+    st.grass_block = st_resolve_synth(mut st, "minecraft:grass_block")
+    st.cobblestone = st_resolve_synth(mut st, "minecraft:cobblestone")
+    st.glowstone = st_resolve_synth(mut st, "minecraft:glowstone")
+    st.iron_bars = st_resolve_synth(mut st, "minecraft:iron_bars")
+    st.rail_x = st_resolve_synth(mut st, "minecraft:rail[shape=east_west]")
+    st.rail_z = st_resolve_synth(mut st, "minecraft:rail[shape=north_south]")
+    st.torch = st_resolve_synth(mut st, "minecraft:torch")
+    st.wall_torch[0u64] = st_resolve_synth(mut st, "minecraft:wall_torch[facing=north]")
+    st.wall_torch[1u64] = st_resolve_synth(mut st, "minecraft:wall_torch[facing=east]")
+    st.wall_torch[2u64] = st_resolve_synth(mut st, "minecraft:wall_torch[facing=south]")
+    st.wall_torch[3u64] = st_resolve_synth(mut st, "minecraft:wall_torch[facing=west]")
+    st.vine[0u64] = st_resolve_synth(mut st, "minecraft:vine[north=true]")
+    st.vine[1u64] = st_resolve_synth(mut st, "minecraft:vine[east=true]")
+    st.vine[2u64] = st_resolve_synth(mut st, "minecraft:vine[south=true]")
+    st.vine[3u64] = st_resolve_synth(mut st, "minecraft:vine[west=true]")
+    st.leaves[0u64] = st_resolve_synth(mut st, "minecraft:oak_leaves[persistent=true]")
+    st.leaves[1u64] = st_resolve_synth(mut st, "minecraft:jungle_leaves[persistent=true]")
+    st.leaves[2u64] = st_resolve_synth(mut st, "minecraft:spruce_leaves[persistent=true]")
+    st.rubble_dirt[0u64] = st_resolve_synth(mut st, "minecraft:mossy_stone_bricks")
+    st.rubble_dirt[1u64] = st_resolve_synth(mut st, "minecraft:mossy_cobblestone")
+    st.rubble_dirt[2u64] = st_resolve_synth(mut st, "minecraft:moss_block")
+    let i: u64 = 0u64
+    while i < 112u64 {
+        st.doors[i] = st_resolve_synth(mut st, "minecraft:oak_door[idx=$i]")
+        i += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < reg.variants.len() {
+        let bi: u64 = 0u64
+        while bi < reg.variants[vi].blocks.len() {
+            let _ = st_resolve_synth(mut st, reg.variants[vi].blocks[bi].block)
+            bi += 1u64
+        }
+        vi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < reg.palettes.len() {
+        let ei: u64 = 0u64
+        while ei < reg.palettes[pi].entries.len() {
+            let e: view PaletteEntry = reg.palettes[pi].entries.get_view(ei) ?? break
+            if !e.block.is_empty() { let _ = st_resolve_synth(mut st, e.block) }
+            if !e.damaged.is_empty() { let _ = st_resolve_synth(mut st, e.damaged) }
+            let bi: u64 = 0u64
+            while bi < e.blocks.len() {
+                let _ = st_resolve_synth(mut st, e.blocks[bi].block)
+                bi += 1u64
+            }
+            ei += 1u64
+        }
+        pi += 1u64
+    }
+    st.ready = true
+}
+
+/// Returns cached `SF_*` flags for `sid` (O(1), zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn st_flags(st: StateTable, sid: u32) -> u16 {
+    if sid.to_u64() < STATE_LUT_CAP { st.flags[sid.to_u64()] } else { 0u16 }
+}
+
+/// Returns `true` when `sid` is air.
+@budget(max_heap_allocs: 0)
+pub fn st_is_air(st: StateTable, sid: u32) -> bool {
+    sid == st.air || (st_flags(st, sid) & SF_AIR) != 0u16
+}
+
+/// Returns `true` when `sid` is air, water, or lava.
+@budget(max_heap_allocs: 0)
+pub fn st_is_empty(st: StateTable, sid: u32) -> bool {
+    sid == st.air || sid == st.water || (st_flags(st, sid) & (SF_AIR | SF_FLUID)) != 0u16
+}
+
+/// Returns `true` when `sid` is empty or foliage/surface plant.
+@budget(max_heap_allocs: 0)
+pub fn st_is_foliage_or_empty(st: StateTable, sid: u32) -> bool {
+    sid == st.air || (st_flags(st, sid) & (SF_AIR | SF_FLUID | SF_FOLIAGE)) != 0u16
+}
+
+/// Applies `Transform` `t` to `sid` via the precomputed O(1) LUT (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn st_transform(st: StateTable, sid: u32, t: Transform) -> u32 {
+    if t == .RotateNone || sid.to_u64() >= STATE_LUT_CAP { return sid }
+    let slot: u16 = st.xform_slot[sid.to_u64()]
+    if slot == NONE_U16 { return sid }
+    st.xform_lut[slot.to_u64() * TRANSFORM_COUNT + transform_idx(t)]
+}
+
+/// Returns the pre-resolved door state (`kind` `0..7`, `facing` `0=N,1=E,2=S,3=W`).
+@budget(max_heap_allocs: 0)
+pub fn st_door(st: StateTable, kind: u8, upper: bool, left: bool, facing: u8) -> u32 {
+    let k: u64 = (kind % 7u8).to_u64()
+    let u: u64 = if upper { 1u64 } else { 0u64 }
+    let l: u64 = if left { 1u64 } else { 0u64 }
+    let f: u64 = (facing & 3u8).to_u64()
+    st.doors[((k * 2u64 + u) * 2u64 + l) * 4u64 + f]
+}
+
+// --- CompiledPalette ---
+
+/// Slot kind: undefined character.
+pub const CP_NONE: u8 = 0u8
+/// Slot kind: single deterministic `state_id`.
+pub const CP_SINGLE: u8 = 1u8
+/// Slot kind: 128-entry weighted random `state_id` slice in `rand_pool`.
+pub const CP_RAND: u8 = 2u8
+
+/// Explosion damage replacement pair `(from_state, to_state)`.
+@derive(Copy, Eq)
+pub struct DamagePair {
+    /// Original state ID.
+    pub from: u32
+    /// Damaged state ID (typically `iron_bars`).
+    pub to: u32
+}
+
+/// Fast 128-entry ASCII compiled palette for zero-allocation part stamping.
+pub struct CompiledPalette {
+    /// Per-ASCII-char slot kind (`CP_*`).
+    pub kind: [u8; 128]
+    /// Single `state_id` when `kind[c] == CP_SINGLE`.
+    pub single: [u32; 128]
+    /// Offset into `rand_pool` (128 consecutive `u32`s) when `kind[c] == CP_RAND`.
+    pub rand_off: [u32; 128]
+    /// Index into `infos` (`NONE_U16` if no special metadata).
+    pub info_idx: [u16; 128]
+    /// Flat 128-slot weighted random state buckets.
+    pub rand_pool: Vec<u32>
+    /// Special metadata entries (`torch`, `loot`, `mob`, `tag`).
+    pub infos: Vec<PaletteInfo>
+    /// Explosion damage mappings (`from -> to`).
+    pub damaged: Vec<DamagePair>
+}
+
+/// Creates an empty `CompiledPalette`.
+pub fn cp_new() -> CompiledPalette {
+    CompiledPalette {
+        kind: [CP_NONE; 128],
+        single: [0u32; 128],
+        rand_off: [0u32; 128],
+        info_idx: [NONE_U16; 128],
+        rand_pool: Vec.new<u32>(),
+        infos: Vec.new<PaletteInfo>(),
+        damaged: Vec.new<DamagePair>(),
+    }
+}
+
+/// Clones a `CompiledPalette` (used when overlaying a part's local palette).
+pub fn cp_clone(cp: CompiledPalette) -> CompiledPalette {
+    let rp: Vec<u32> = Vec.with_capacity<u32>(cp.rand_pool.len())
+    let i: u64 = 0u64
+    while i < cp.rand_pool.len() {
+        rp.push(cp.rand_pool[i])
+        i += 1u64
+    }
+    let inf: Vec<PaletteInfo> = Vec.with_capacity<PaletteInfo>(cp.infos.len())
+    i = 0u64
+    while i < cp.infos.len() {
+        inf.push(palette_info_clone(cp.infos[i]))
+        i += 1u64
+    }
+    let dmg: Vec<DamagePair> = Vec.with_capacity<DamagePair>(cp.damaged.len())
+    i = 0u64
+    while i < cp.damaged.len() {
+        dmg.push(cp.damaged[i])
+        i += 1u64
+    }
+    CompiledPalette {
+        kind: cp.kind, single: cp.single, rand_off: cp.rand_off, info_idx: cp.info_idx,
+        rand_pool: move rp, infos: move inf, damaged: move dmg,
+    }
+}
+
+priv fn cp_push_weighted(mut cp: CompiledPalette, st: StateTable, ch: u8, list: Vec<WeightedBlock>, dmg_id: u32, has_dmg: bool) {
+    if list.is_empty() { return }
+    let ci: u64 = ch.to_u64()
+    if list.len() == 1u64 {
+        let sid: u32 = st_lookup(st, list[0u64].block)
+        cp.kind[ci] = CP_SINGLE
+        cp.single[ci] = sid
+        if has_dmg { cp_add_dmg(mut cp, sid, dmg_id) }
+        return
+    }
+    let off: u32 = cp.rand_pool.len().to_u32()
+    let filled: u64 = 0u64
+    let last_sid: u32 = st.air
+    let i: u64 = 0u64
+    while i < list.len() && filled < 128u64 {
+        let sid: u32 = st_lookup(st, list[i].block)
+        last_sid = sid
+        if has_dmg { cp_add_dmg(mut cp, sid, dmg_id) }
+        let w: i32 = list[i].weight
+        let k: i32 = 0i32
+        while k < w && filled < 128u64 {
+            cp.rand_pool.push(sid)
+            filled += 1u64
+            k += 1i32
+        }
+        i += 1u64
+    }
+    while filled < 128u64 {
+        cp.rand_pool.push(last_sid)
+        filled += 1u64
+    }
+    cp.kind[ci] = CP_RAND
+    cp.rand_off[ci] = off
+}
+
+priv fn cp_add_dmg(mut cp: CompiledPalette, from: u32, to: u32) {
+    let i: u64 = 0u64
+    while i < cp.damaged.len() {
+        if cp.damaged[i].from == from {
+            cp.damaged[i].to = to
+            return
+        }
+        i += 1u64
+    }
+    cp.damaged.push(DamagePair { from, to })
+}
+
+/// Merges a slice of `AssetRegistry.palettes` indices into `cp`, resolving `frompalette` aliases.
+pub fn cp_add_palettes(mut cp: CompiledPalette, reg: AssetRegistry, st: StateTable, pal_indices: [u32]) {
+    // Pass 1: direct block / blocks / variant entries.
+    let pi: u64 = 0u64
+    while pi < pal_indices.len() {
+        let pidx: u32 = pal_indices[pi]
+        if pidx != NONE_U32 && pidx.to_u64() < reg.palettes.len() {
+            let p: view PaletteAsset = reg.palettes.get_view(pidx.to_u64()) ?? break
+            let ei: u64 = 0u64
+            while ei < p.entries.len() {
+                let e: view PaletteEntry = p.entries.get_view(ei) ?? break
+                if e.ch < 128u8 {
+                    let ci: u64 = e.ch.to_u64()
+                    let has_dmg: bool = !e.damaged.is_empty()
+                    let dmg_id: u32 = if has_dmg { st_lookup(st, e.damaged) } else { 0u32 }
+                    if !e.block.is_empty() {
+                        let sid: u32 = st_lookup(st, e.block)
+                        cp.kind[ci] = CP_SINGLE
+                        cp.single[ci] = sid
+                        cp.info_idx[ci] = NONE_U16
+                        if has_dmg { cp_add_dmg(mut cp, sid, dmg_id) }
+                    } else if !e.blocks.is_empty() {
+                        cp_push_weighted(mut cp, st, e.ch, e.blocks, dmg_id, has_dmg)
+                        cp.info_idx[ci] = NONE_U16
+                    } else if !e.variant.is_empty() {
+                        if reg.variant_idx.lookup(norm_lc_id(e.variant)) is .Some(vi) {
+                            cp_push_weighted(mut cp, st, e.ch, reg.variants[vi.to_u64()].blocks, dmg_id, has_dmg)
+                            cp.info_idx[ci] = NONE_U16
+                        }
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    // Pass 2: fixed-point `frompalette` alias resolution (bounded to 8 rounds).
+    let round: u32 = 0u32
+    while round < 8u32 {
+        let dirty: bool = false
+        pi = 0u64
+        while pi < pal_indices.len() {
+            let pidx: u32 = pal_indices[pi]
+            if pidx != NONE_U32 && pidx.to_u64() < reg.palettes.len() {
+                let p: view PaletteAsset = reg.palettes.get_view(pidx.to_u64()) ?? break
+                let ei: u64 = 0u64
+                while ei < p.entries.len() {
+                    let e: view PaletteEntry = p.entries.get_view(ei) ?? break
+                    if e.ch < 128u8 && e.from_char != 0u8 && e.from_char < 128u8 {
+                        let dst: u64 = e.ch.to_u64()
+                        let src: u64 = e.from_char.to_u64()
+                        if cp.kind[src] != CP_NONE && cp.kind[dst] == CP_NONE {
+                            cp.kind[dst] = cp.kind[src]
+                            cp.single[dst] = cp.single[src]
+                            cp.rand_off[dst] = cp.rand_off[src]
+                            cp.info_idx[dst] = NONE_U16
+                            dirty = true
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        if !dirty { break }
+        round += 1u32
+    }
+    // Pass 3: attach special `PaletteInfo` metadata.
+    pi = 0u64
+    while pi < pal_indices.len() {
+        let pidx: u32 = pal_indices[pi]
+        if pidx != NONE_U32 && pidx.to_u64() < reg.palettes.len() {
+            let p: view PaletteAsset = reg.palettes.get_view(pidx.to_u64()) ?? break
+            let ei: u64 = 0u64
+            while ei < p.entries.len() {
+                let e: view PaletteEntry = p.entries.get_view(ei) ?? break
+                if e.ch < 128u8 && palette_info_is_special(e.info) {
+                    let ii: u16 = cp.infos.len().to_u16()
+                    cp.infos.push(palette_info_clone(e.info))
+                    cp.info_idx[e.ch.to_u64()] = ii
+                }
+                ei += 1u64
+            }
+        }
+        pi += 1u64
+    }
+}
+
+/// Returns `true` when `ch` is defined in `cp` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_is_defined(cp: CompiledPalette, ch: u8) -> bool {
+    ch < 128u8 && cp.kind[ch.to_u64()] != CP_NONE
+}
+
+/// Returns `true` when `ch` maps to a single non-random `state_id` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_is_simple(cp: CompiledPalette, ch: u8) -> bool {
+    ch < 128u8 && cp.kind[ch.to_u64()] == CP_SINGLE
+}
+
+/// Resolves `ch` using a deterministic 7-bit palette index `rand7` (`0..128`), zero heap allocs.
+@budget(max_heap_allocs: 0)
+pub fn cp_get_idx(cp: CompiledPalette, ch: u8, rand7: u32, fallback: u32) -> u32 {
+    if ch >= 128u8 { return fallback }
+    let ci: u64 = ch.to_u64()
+    let k: u8 = cp.kind[ci]
+    if k == CP_SINGLE { return cp.single[ci] }
+    if k == CP_RAND { return cp.rand_pool[cp.rand_off[ci].to_u64() + (rand7 & 127u32).to_u64()] }
+    fallback
+}
+
+/// Resolves `ch` advancing `rng` only for `CP_RAND` entries (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_get(cp: CompiledPalette, ch: u8, mut rng: JavaRng, fallback: u32) -> u32 {
+    if ch >= 128u8 { return fallback }
+    let ci: u64 = ch.to_u64()
+    let k: u8 = cp.kind[ci]
+    if k == CP_SINGLE { return cp.single[ci] }
+    if k == CP_RAND {
+        let r: u32 = jrng_next_bits(mut rng, 7u64)
+        return cp.rand_pool[cp.rand_off[ci].to_u64() + (r & 127u32).to_u64()]
+    }
+    fallback
+}
+
+/// Returns the damaged replacement state for `sid`, or `NONE_U32` if none (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_damaged(cp: CompiledPalette, sid: u32) -> u32 {
+    let i: u64 = 0u64
+    let n: u64 = cp.damaged.len()
+    while i < n {
+        if cp.damaged[i].from == sid { return cp.damaged[i].to }
+        i += 1u64
+    }
+    NONE_U32
+}

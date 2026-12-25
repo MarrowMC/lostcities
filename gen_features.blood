@@ -1,0 +1,1950 @@
+namespace lostcities
+
+// Complete deterministic LostCityTerrainFeature and sub-generators:
+// part stamping (with @budget(max_heap_allocs: 0) fast path), buildings,
+// doors, underground corridors, streets (normal/large/tertiary/full/slope/park),
+// borders, fronts, stairs, bridges, highways, railways + dungeons + staircases,
+// monorails, city spheres, scattered buildings, stuff decorations, ruins,
+// rubble, debris, explosion damage, terrain transition smoothing, torches, and vines.
+
+@budget(max_heap_allocs: 0)
+priv fn first_dry_y(info: BuildingInfo, p: LostCityProfile) -> i32 {
+    if info.water_level <= info.ground_level || p.avoid_water { return -1000000i32 }
+    if p.sealevel == -1i32 { info.water_level } else { info.water_level + 1i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_range(mut cd: ChunkDriver, st: StateTable, liquid: u32, water_level: i32, x: i32, z: i32, y1: i32, y2: i32, do_water: bool) {
+    if do_water {
+        cd_set_range(mut cd, x, y1, z, min_i32(y2, water_level + 1i32), liquid)
+        cd_set_range(mut cd, x, max_i32(y1, water_level + 1i32), z, y2, st.air)
+    } else {
+        cd_set_range(mut cd, x, y1, z, y2, st.air)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_random_leaf(st: StateTable, cp: CompiledPalette, leaves_char: u8, mut rng: JavaRng) -> u32 {
+    if leaves_char != 0u8 && cp_is_defined(cp, leaves_char) {
+        return cp_get(cp, leaves_char, mut rng, st.leaves[0u64])
+    }
+    let r: u32 = jrng_next_bits(mut rng, 7u64)
+    if r < 20u32 { st.leaves[1u64] } else if r < 40u32 { st.leaves[2u64] } else { st.leaves[0u64] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_random_dirt(st: StateTable, cp: CompiledPalette, dirt_char: u8, mut rng: JavaRng) -> u32 {
+    if dirt_char != 0u8 && cp_is_defined(cp, dirt_char) {
+        return cp_get(cp, dirt_char, mut rng, st.rubble_dirt[2u64])
+    }
+    let r: u32 = jrng_next_bits(mut rng, 7u64)
+    if r < 20u32 { st.rubble_dirt[0u64] } else if r < 60u32 { st.rubble_dirt[1u64] } else { st.rubble_dirt[2u64] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_palette_col(mut cd: ChunkDriver, st: StateTable, cp: CompiledPalette, x: i32, y0: i32, z: i32, y1: i32, ch: u8, mut rng: JavaRng) {
+    if y1 <= y0 { return }
+    if cp_is_simple(cp, ch) {
+        let sid: u32 = cp_get_idx(cp, ch, 0u32, st.stone)
+        if sid != st.hard_air { cd_set_range(mut cd, x, y0, z, y1, sid) }
+    } else {
+        let y: i32 = y0
+        while y < y1 {
+            let sid: u32 = cp_get(cp, ch, mut rng, st.stone)
+            if sid != st.hard_air { cd_set(mut cd, x, y, z, sid) }
+            y += 1i32
+        }
+    }
+}
+
+priv fn pick_part_name(list: Vec<str>, mut rng: JavaRng) -> str {
+    if list.is_empty() { return "" }
+    if list.len() == 1u64 { return list[0u64].clone() }
+    let idx: u64 = jrng_next_int(mut rng, list.len().to_i32()).to_u64()
+    list[idx].clone()
+}
+
+/// Zero-allocation fast-path part stamper for parts without special metadata (`loot`/`mob`/`tag`/`torch`/`sapling`).
+/// Returns `oy + part.y_size`.
+@budget(max_heap_allocs: 0)
+pub fn stamp_part_fast(
+    mut cd: ChunkDriver,
+    st: StateTable,
+    cp: CompiledPalette,
+    part: BuildingPart,
+    tr: Transform,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    hard_air_mode: HardAir,
+    water_level: i32,
+    liquid: u32,
+    avoid_water: bool,
+    avoid_foliage: bool,
+    mut rng: JavaRng,
+) -> i32 {
+    let xs: i32 = part.x_size
+    let zs: i32 = part.z_size
+    let ys: i32 = part.y_size
+    let x: i32 = 0i32
+    while x < xs {
+        let z: i32 = 0i32
+        while z < zs {
+            let ci: u64 = (z * xs + x).to_u64()
+            if part.col_used[ci] != 0u8 {
+                let rx: i32 = ox + transform_x(tr, x, z)
+                let rz: i32 = oz + transform_z(tr, x, z)
+                let base: u64 = ci * ys.to_u64()
+                let y: i32 = 0i32
+                while y < ys {
+                    let ch: u8 = part.vdata[base + y.to_u64()]
+                    if ch != ' ' && ch < 128u8 {
+                        let b: u32 = cp_get(cp, ch, mut rng, st.air)
+                        if tr != .RotateNone { b = st_transform(st, b, tr) }
+                        if b != st.air {
+                            if b == liquid && avoid_water {
+                                cd_set(mut cd, rx, oy + y, rz, st.air)
+                            } else if b == st.hard_air {
+                                if part.meta_forcedair || hard_air_mode == .Air {
+                                    cd_set(mut cd, rx, oy + y, rz, st.air)
+                                } else if hard_air_mode == .WaterLevel {
+                                    let wb: u32 = if !avoid_foliage && !part.meta_nowater && oy + y < water_level { liquid } else { st.air }
+                                    cd_set(mut cd, rx, oy + y, rz, wb)
+                                }
+                            } else {
+                                cd_set(mut cd, rx, oy + y, rz, b)
+                            }
+                        }
+                    }
+                    y += 1i32
+                }
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+    oy + ys
+}
+
+/// Stamps `part_idx` into `cd`, handling local palettes, transforms, `HardAir`, torches, loot, spawners, NBT tags, and saplings.
+pub fn generate_part(
+    mut cd: ChunkDriver,
+    dc: DimContext,
+    reg: AssetRegistry,
+    st: StateTable,
+    base_cp: CompiledPalette,
+    info: BuildingInfo,
+    part_idx: u32,
+    tr: Transform,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    hard_air_mode: HardAir,
+    mut rng: JavaRng,
+) -> i32 {
+    if part_idx == NONE_U32 || part_idx.to_u64() >= reg.parts.len() { return oy }
+    let .Some(part) = reg.parts.get_view(part_idx.to_u64()) else { return oy }
+    let has_local: bool = part.local_palette_idx != NONE_U32
+    let local_cp: CompiledPalette = if has_local {
+        let c: CompiledPalette = cp_clone(base_cp)
+        let one: [u32; 1] = [part.local_palette_idx]
+        cp_add_palettes(mut c, reg, st, one)
+        c
+    } else {
+        cp_new()
+    }
+    let p: view LostCityProfile = if info.outside { dc.outside_profile } else { dc.profile }
+    if p.editmode && cd.part_records.len() < 128u64 {
+        cd.part_records.push(PartRecord { part_id: part.id.clone(), ox, oy, oz, transform: transform_idx(tr).to_u8() })
+    }
+    if has_local {
+        generate_part_with_cp(mut cd, dc, reg, st, local_cp, info, part, p, tr, ox, oy, oz, hard_air_mode, mut rng)
+    } else {
+        generate_part_with_cp(mut cd, dc, reg, st, base_cp, info, part, p, tr, ox, oy, oz, hard_air_mode, mut rng)
+    }
+}
+
+priv fn generate_part_with_cp(
+    mut cd: ChunkDriver,
+    dc: DimContext,
+    reg: AssetRegistry,
+    st: StateTable,
+    cp: CompiledPalette,
+    info: BuildingInfo,
+    part: BuildingPart,
+    p: LostCityProfile,
+    tr: Transform,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    hard_air_mode: HardAir,
+    mut rng: JavaRng,
+) -> i32 {
+    let xs: i32 = part.x_size
+    let zs: i32 = part.z_size
+    let ys: i32 = part.y_size
+    let liquid: u32 = dc.liquid_state
+    let x: i32 = 0i32
+    while x < xs {
+        let z: i32 = 0i32
+        while z < zs {
+            let ci: u64 = (z * xs + x).to_u64()
+            if part.col_used[ci] != 0u8 {
+                let rx: i32 = ox + transform_x(tr, x, z)
+                let rz: i32 = oz + transform_z(tr, x, z)
+                let base: u64 = ci * ys.to_u64()
+                let y: i32 = 0i32
+                while y < ys {
+                    let ch: u8 = part.vdata[base + y.to_u64()]
+                    if ch != ' ' && ch < 128u8 {
+                        let wy: i32 = oy + y
+                        let b: u32 = cp_get(cp, ch, mut rng, st.air)
+                        if tr != .RotateNone { b = st_transform(st, b, tr) }
+                        if b != st.air {
+                            let write: bool = true
+                            if b == liquid {
+                                if p.avoid_water { b = st.air }
+                            } else if b == st.hard_air {
+                                if part.meta_forcedair || hard_air_mode == .Air {
+                                    b = st.air
+                                } else if hard_air_mode == .WaterLevel {
+                                    b = if !p.avoid_foliage && !part.meta_nowater && wy < info.water_level { liquid } else { st.air }
+                                } else {
+                                    write = false
+                                }
+                            } else {
+                                let ii: u16 = cp.info_idx[ch.to_u64()]
+                                if ii != NONE_U16 && ii.to_u64() < cp.infos.len() {
+                                    let .Some(inf) = cp.infos.get_view(ii.to_u64()) else { break }
+                                    if inf.is_torch {
+                                        if p.generate_lighting {
+                                            cd.torches.push(LocalPos { lx: rx, y: wy, lz: rz })
+                                        } else {
+                                            b = st.air
+                                        }
+                                    } else if !inf.loot.is_empty() {
+                                        if !info.no_loot && p.generate_loot {
+                                            let bn: str = if info.building_idx != NONE_U32 { reg.buildings[info.building_idx.to_u64()].short_name.clone() } else { "" }
+                                            cd.loots.push(LootTodo { lx: rx, y: wy, lz: rz, condition: inf.loot.clone(), part_name: part.short_name.clone(), building_name: move bn })
+                                        }
+                                    } else if !inf.mob.is_empty() {
+                                        if p.generate_spawners && !info.no_loot {
+                                            let bn: str = if info.building_idx != NONE_U32 { reg.buildings[info.building_idx.to_u64()].short_name.clone() } else { "" }
+                                            let cctx: ConditionCtx = ConditionCtx {
+                                                level: (wy - p.groundlevel) / FLOOR_HEIGHT,
+                                                floor: (wy - bi_city_ground(info)) / FLOOR_HEIGHT,
+                                                floors_below: info.cellars, floors_above: info.floors,
+                                                part: part.short_name.clone(), below_part: "<none>", building: move bn,
+                                                biome: biome_kind_id(dc_biome(dc, info.cx, info.cz)),
+                                                cx: info.cx, cz: info.cz, is_building: info.has_building,
+                                                is_sphere: dc_uses_spheres(dc) && !info.outside,
+                                            }
+                                            let mob_id: str = condition_pick(reg, inf.mob, cctx, mut rng)
+                                            let eid: str = if mob_id.is_empty() { "minecraft:zombie" } else { mob_id }
+                                            cd.spawners.push(SpawnerTodo { lx: rx, y: wy, lz: rz, entity_id: move eid })
+                                        } else {
+                                            b = st.air
+                                        }
+                                    } else if !inf.nbt.is_empty() {
+                                        let nb: Vec<u8> = Vec.with_capacity<u8>(inf.nbt.len())
+                                        let k: u64 = 0u64
+                                        while k < inf.nbt.len() {
+                                            nb.push(inf.nbt[k])
+                                            k += 1u64
+                                        }
+                                        cd.nbts.push(NbtTodo { dim: dc.dim, x: info.cx * 16i32 + rx, y: wy, z: info.cz * 16i32 + rz, nbt: move nb })
+                                    }
+                                } else {
+                                    let fl: u16 = st_flags(st, b)
+                                    if (fl & (SF_SAPLING | SF_FLOWER)) != 0u16 {
+                                        if p.avoid_foliage {
+                                            b = st.air
+                                        } else if (fl & SF_SAPLING) != 0u16 {
+                                            cd.saplings.push(LocalPos { lx: rx, y: wy, lz: rz })
+                                        }
+                                    }
+                                }
+                            }
+                            if write {
+                                cd_set(mut cd, rx, wy, rz, b)
+                            }
+                        }
+                    }
+                    y += 1i32
+                }
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+    oy + ys
+}
+
+priv fn generate_support_part(mut cd: ChunkDriver, reg: AssetRegistry, st: StateTable, base_cp: CompiledPalette, part_idx: u32, tr: Transform, top_y: i32, mut rng: JavaRng) {
+    if part_idx == NONE_U32 || part_idx.to_u64() >= reg.parts.len() { return }
+    let .Some(part) = reg.parts.get_view(part_idx.to_u64()) else { return }
+    if part.y_size <= 0i32 { return }
+    let cp: CompiledPalette = if part.local_palette_idx != NONE_U32 {
+        let c: CompiledPalette = cp_clone(base_cp)
+        let one: [u32; 1] = [part.local_palette_idx]
+        cp_add_palettes(mut c, reg, st, one)
+        c
+    } else {
+        cp_clone(base_cp)
+    }
+    let x: i32 = 0i32
+    while x < part.x_size {
+        let z: i32 = 0i32
+        while z < part.z_size {
+            if part.col_used[(z * part.x_size + x).to_u64()] != 0u8 {
+                let rx: i32 = transform_x(tr, x, z)
+                let rz: i32 = transform_z(tr, x, z)
+                let y: i32 = top_y
+                let py: i32 = part.y_size - 1i32
+                while y >= cd.min_y && st_is_empty(st, cd_get(cd, rx, y, rz, st.air)) {
+                    let ch: u8 = part_char(part, x, py, z)
+                    let sid: u32 = cp_get(cp, ch, mut rng, st.air)
+                    if sid != st.air && sid != st.hard_air {
+                        cd_set(mut cd, rx, y, rz, st_transform(st, sid, tr))
+                    }
+                    y -= 1i32
+                    py -= 1i32
+                    if py < 0i32 { py = part.y_size - 1i32 }
+                }
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+// --- Terrain flattening & 2-ring transition smoothing ---
+
+priv fn move_down(mut cd: ChunkDriver, st: StateTable, liquid: u32, x: i32, z: i32, target_y: i32, fdy: i32) -> bool {
+    let max_y: i32 = cd_max_y_excl(cd) - 1i32
+    let y: i32 = max_y
+    let hi_fol: i32 = -1000000i32
+    while y > target_y && st_is_foliage_or_empty(st, cd_get(cd, x, y, z, st.air)) {
+        if !st_is_empty(st, cd_get(cd, x, y, z, st.air)) && y > hi_fol { hi_fol = y }
+        y -= 1i32
+    }
+    if y <= target_y {
+        // Still clear stray foliage/trees strictly above target_y when flattening city chunks!
+        if hi_fol > target_y {
+            let cy: i32 = hi_fol
+            while cy >= target_y {
+                if !st_is_empty(st, cd_get(cd, x, cy, z, st.air)) {
+                    cd_set(mut cd, x, cy, z, if cy < fdy { liquid } else { st.air })
+                }
+                cy -= 1i32
+            }
+        }
+        return false
+    }
+    let surf: i32 = y
+    let buf: [u32; 6] = [st.dirt; 6]
+    let bn: u64 = 0u64
+    let sy: i32 = surf
+    while sy >= target_y && bn < 6u64 {
+        buf[bn] = cd_get(cd, x, sy, z, st.dirt)
+        bn += 1u64
+        sy -= 1i32
+    }
+    let clear_from: i32 = if hi_fol > surf { hi_fol } else { surf }
+    let cy: i32 = clear_from
+    while cy >= target_y {
+        cd_set(mut cd, x, cy, z, if cy < fdy { liquid } else { st.air })
+        cy -= 1i32
+    }
+    let i: u64 = 0u64
+    while i < bn && cy > cd.min_y {
+        cd_set(mut cd, x, cy, z, buf[i])
+        cy -= 1i32
+        i += 1u64
+    }
+    true
+}
+
+priv fn move_up(mut cd: ChunkDriver, st: StateTable, base_state: u32, x: i32, z: i32, target_y: i32) {
+    let y: i32 = target_y
+    while y > cd.min_y && st_is_foliage_or_empty(st, cd_get(cd, x, y, z, st.air)) {
+        y -= 1i32
+    }
+    if y >= target_y { return }
+    let top_blk: u32 = cd_get(cd, x, y, z, st.dirt)
+    let sub_blk: u32 = if y > cd.min_y + 1i32 { cd_get(cd, x, y - 1i32, z, st.dirt) } else { st.dirt }
+    let fill_top: u32 = if top_blk == st.bedrock { st.grass_block } else { top_blk }
+    let fill_sub: u32 = if st_is_empty(st, sub_blk) || sub_blk == st.bedrock { st.dirt } else { sub_blk }
+    // Fill gap cleanly without leaving hollow overhangs.
+    let cy: i32 = y + 1i32
+    while cy < target_y - 3i32 {
+        cd_set(mut cd, x, cy, z, base_state)
+        cy += 1i32
+    }
+    while cy < target_y {
+        cd_set(mut cd, x, cy, z, fill_sub)
+        cy += 1i32
+    }
+    cd_set(mut cd, x, target_y, z, fill_top)
+}
+
+priv fn correct_terrain_shape(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, info: BuildingInfo) {
+    let mm00: MinMax = desired_height_l2(mut dc, reg, info.cx, info.cz)
+    let mm10: MinMax = desired_height_l2(mut dc, reg, info.cx + 1i32, info.cz)
+    let mm01: MinMax = desired_height_l2(mut dc, reg, info.cx, info.cz + 1i32)
+    let mm11: MinMax = desired_height_l2(mut dc, reg, info.cx + 1i32, info.cz + 1i32)
+    let max_y: i32 = cd_max_y_excl(cd)
+    if mm00.mx >= max_y && mm10.mx >= max_y && mm01.mx >= max_y && mm11.mx >= max_y {
+        return
+    }
+    let ch: i32 = cd_surface_y(cd, st, 8i32, 8i32)
+    let max_p: f32 = (ch + 40i32).to_f32()
+    let min_p: f32 = (ch - 40i32).to_f32()
+    let max00: f32 = if mm00.mx >= max_y { max_p } else { mm00.mx.to_f32() }
+    let max10: f32 = if mm10.mx >= max_y { max_p } else { mm10.mx.to_f32() }
+    let max01: f32 = if mm01.mx >= max_y { max_p } else { mm01.mx.to_f32() }
+    let max11: f32 = if mm11.mx >= max_y { max_p } else { mm11.mx.to_f32() }
+    let min00: f32 = if mm00.mn >= max_y { min_p } else { mm00.mn.to_f32() }
+    let min10: f32 = if mm10.mn >= max_y { min_p } else { mm10.mn.to_f32() }
+    let min01: f32 = if mm01.mn >= max_y { min_p } else { mm01.mn.to_f32() }
+    let min11: f32 = if mm11.mn >= max_y { min_p } else { mm11.mn.to_f32() }
+    let fdy: i32 = first_dry_y(info, dc.profile)
+    let x: i32 = 0i32
+    while x < 16i32 {
+        let fx: f32 = (15i32 - x).to_f32() / 15.0f32
+        let maxh0: f32 = max11 + (max01 - max11) * fx
+        let maxh1: f32 = max10 + (max00 - max10) * fx
+        let minh0: f32 = min11 + (min01 - min11) * fx
+        let minh1: f32 = min10 + (min00 - min10) * fx
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let fz: f32 = (15i32 - z).to_f32() / 15.0f32
+            let mxh: f32 = maxh0 + (maxh1 - maxh0) * fz
+            let mnh: f32 = minh0 + (minh1 - minh0) * fz
+            let free: f32 = if mxh - mnh - 4.0f32 > 0.0f32 { mxh - mnh - 4.0f32 } else { 0.0f32 }
+            let nstr: f32 = clamp_f32(free / 20.0f32, 0.0f32, 1.0f32)
+            let wx: f64 = (info.cx * 16i32 + x).to_f64()
+            let wz: f64 = (info.cz * 16i32 + z).to_f64()
+            let noff: f32 = (simplex_value(dc.transition_noise, wx / 28.0f64, wz / 28.0f64) * 3.0f64
+                + simplex_value(dc.transition_noise, (wx + 10000.0f64) / 11.0f64, (wz - 10000.0f64) / 11.0f64)).to_f32() * nstr
+            let ty_max: i32 = min_i32(max_y - 1i32, (mxh + noff).to_i32())
+            let ty_min: i32 = max_i32(cd.min_y + 1i32, (mnh + noff).to_i32())
+            if !move_down(mut cd, st, dc.liquid_state, x, z, ty_max, fdy) {
+                move_up(mut cd, st, dc.base_state, x, z, ty_min)
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+priv fn fill_to_ground(mut cd: ChunkDriver, st: StateTable, cp: CompiledPalette, base_state: u32, lowest: i32, border_ch: u8, mut rng: JavaRng) {
+    let deep: i32 = max_i32(cd.min_y + 1i32, lowest - 10i32)
+    let x: i32 = 0i32
+    while x < 16i32 {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let side: bool = x == 0i32 || x == 15i32 || z == 0i32 || z == 15i32
+            let y: i32 = lowest - 1i32
+            while y > deep && st_is_empty(st, cd_get(cd, x, y, z, st.air)) {
+                let b: u32 = if side { cp_get(cp, border_ch, mut rng, base_state) } else { base_state }
+                cd_set(mut cd, x, y, z, b)
+                y -= 1i32
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+// --- Doors & Corridors ---
+
+priv fn door_conn_bldg(f: i32, a: BuildingInfo, b: BuildingInfo) -> bool {
+    let la: i32 = f + a.city_level - b.city_level
+    b.has_building && ((la >= 0i32 && la < b.floors) || (la < 0i32 && (-la) <= b.cellars))
+}
+
+priv fn door_conn_outside(reg: AssetRegistry, f: i32, a: BuildingInfo, b: BuildingInfo) -> bool {
+    let fp: u32 = bi_floor_part(a, f)
+    if fp != NONE_U32 && reg.parts[fp.to_u64()].meta_dontconnect { return false }
+    let la: i32 = f + a.city_level - b.city_level
+    (b.is_city && !b.has_building && f == 0i32 && la == 0i32) || (b.has_building && la == b.floors)
+}
+
+priv fn door_conn_bldg_max(reg: AssetRegistry, f: i32, a: BuildingInfo, b: BuildingInfo, is_x: bool) -> bool {
+    let fp1: u32 = bi_floor_part(a, f)
+    if fp1 != NONE_U32 && reg.parts[fp1.to_u64()].meta_dontconnect { return false }
+    let la: i32 = f + a.city_level - b.city_level
+    let fp2: u32 = bi_floor_part(b, la)
+    if fp2 != NONE_U32 && reg.parts[fp2.to_u64()].meta_dontconnect { return false }
+    if !door_conn_bldg(f, a, b) { return false }
+    let idx: i32 = la + b.cellars
+    if is_x { bi_conn_x(b, idx) } else { bi_conn_z(b, idx) }
+}
+
+priv fn generate_doors(mut cd: ChunkDriver, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, xmin: BuildingInfo, xmax: BuildingInfo, zmin: BuildingInfo, zmax: BuildingInfo, h0: i32, f: i32, mut rng: JavaRng) {
+    let fch: u8 = if info.building_idx != NONE_U32 { reg.buildings[info.building_idx.to_u64()].filler } else { '#' }
+    let filler: u32 = cp_get(cp, fch, mut rng, st.stone)
+    let h: i32 = h0 - 1i32
+    let dk: u8 = info.door_kind
+    // XMin (west, x=0)
+    if bi_conn_x(info, f + info.cellars) {
+        if door_conn_bldg(f, info, xmin) {
+            cd_set_range(mut cd, 0i32, h, 6i32, h + 4i32, filler)
+            cd_set_range(mut cd, 0i32, h, 9i32, h + 4i32, filler)
+            cd_set(mut cd, 0i32, h, 7i32, filler)
+            cd_set(mut cd, 0i32, h + 1i32, 7i32, st.air)
+            cd_set(mut cd, 0i32, h + 2i32, 7i32, st.air)
+            cd_set(mut cd, 0i32, h + 3i32, 7i32, filler)
+            cd_set(mut cd, 0i32, h, 8i32, filler)
+            cd_set(mut cd, 0i32, h + 1i32, 8i32, st.air)
+            cd_set(mut cd, 0i32, h + 2i32, 8i32, st.air)
+            cd_set(mut cd, 0i32, h + 3i32, 8i32, filler)
+        } else if door_conn_outside(reg, f, info, xmin) {
+            cd_set_range(mut cd, 0i32, h, 6i32, h + 4i32, filler)
+            cd_set_range(mut cd, 0i32, h, 9i32, h + 4i32, filler)
+            cd_set(mut cd, 0i32, h, 7i32, filler)
+            cd_set(mut cd, 0i32, h + 1i32, 7i32, st_door(st, dk, false, true, 1u8))
+            cd_set(mut cd, 0i32, h + 2i32, 7i32, st_door(st, dk, true, true, 1u8))
+            cd_set(mut cd, 0i32, h + 3i32, 7i32, filler)
+            cd_set(mut cd, 0i32, h, 8i32, filler)
+            cd_set(mut cd, 0i32, h + 1i32, 8i32, st_door(st, dk, false, false, 1u8))
+            cd_set(mut cd, 0i32, h + 2i32, 8i32, st_door(st, dk, true, false, 1u8))
+            cd_set(mut cd, 0i32, h + 3i32, 8i32, filler)
+        }
+    }
+    // XMax (east, x=15)
+    if door_conn_bldg_max(reg, f, info, xmax, true) {
+        cd_set_range(mut cd, 15i32, h, 6i32, h + 4i32, filler)
+        cd_set_range(mut cd, 15i32, h, 9i32, h + 4i32, filler)
+        cd_set(mut cd, 15i32, h, 7i32, filler)
+        cd_set(mut cd, 15i32, h + 1i32, 7i32, st.air)
+        cd_set(mut cd, 15i32, h + 2i32, 7i32, st.air)
+        cd_set(mut cd, 15i32, h + 3i32, 7i32, filler)
+        cd_set(mut cd, 15i32, h, 8i32, filler)
+        cd_set(mut cd, 15i32, h + 1i32, 8i32, st.air)
+        cd_set(mut cd, 15i32, h + 2i32, 8i32, st.air)
+        cd_set(mut cd, 15i32, h + 3i32, 8i32, filler)
+    } else if door_conn_outside(reg, f, info, xmax) && bi_conn_x(xmax, f + xmax.cellars) {
+        cd_set_range(mut cd, 15i32, h, 6i32, h + 4i32, filler)
+        cd_set_range(mut cd, 15i32, h, 9i32, h + 4i32, filler)
+        cd_set(mut cd, 15i32, h, 7i32, filler)
+        cd_set(mut cd, 15i32, h + 1i32, 7i32, st_door(st, dk, false, false, 3u8))
+        cd_set(mut cd, 15i32, h + 2i32, 7i32, st_door(st, dk, true, false, 3u8))
+        cd_set(mut cd, 15i32, h + 3i32, 7i32, filler)
+        cd_set(mut cd, 15i32, h, 8i32, filler)
+        cd_set(mut cd, 15i32, h + 1i32, 8i32, st_door(st, dk, false, true, 3u8))
+        cd_set(mut cd, 15i32, h + 2i32, 8i32, st_door(st, dk, true, true, 3u8))
+        cd_set(mut cd, 15i32, h + 3i32, 8i32, filler)
+    }
+    // ZMin (north, z=0)
+    if bi_conn_z(info, f + info.cellars) {
+        if door_conn_bldg(f, info, zmin) {
+            cd_set_range(mut cd, 6i32, h, 0i32, h + 4i32, filler)
+            cd_set_range(mut cd, 9i32, h, 0i32, h + 4i32, filler)
+            cd_set(mut cd, 7i32, h, 0i32, filler)
+            cd_set(mut cd, 7i32, h + 1i32, 0i32, st.air)
+            cd_set(mut cd, 7i32, h + 2i32, 0i32, st.air)
+            cd_set(mut cd, 7i32, h + 3i32, 0i32, filler)
+            cd_set(mut cd, 8i32, h, 0i32, filler)
+            cd_set(mut cd, 8i32, h + 1i32, 0i32, st.air)
+            cd_set(mut cd, 8i32, h + 2i32, 0i32, st.air)
+            cd_set(mut cd, 8i32, h + 3i32, 0i32, filler)
+        } else if door_conn_outside(reg, f, info, zmin) {
+            cd_set_range(mut cd, 6i32, h, 0i32, h + 4i32, filler)
+            cd_set_range(mut cd, 9i32, h, 0i32, h + 4i32, filler)
+            cd_set(mut cd, 7i32, h, 0i32, filler)
+            cd_set(mut cd, 7i32, h + 1i32, 0i32, st_door(st, dk, false, true, 0u8))
+            cd_set(mut cd, 7i32, h + 2i32, 0i32, st_door(st, dk, true, true, 0u8))
+            cd_set(mut cd, 7i32, h + 3i32, 0i32, filler)
+            cd_set(mut cd, 8i32, h, 0i32, filler)
+            cd_set(mut cd, 8i32, h + 1i32, 0i32, st_door(st, dk, false, false, 0u8))
+            cd_set(mut cd, 8i32, h + 2i32, 0i32, st_door(st, dk, true, false, 0u8))
+            cd_set(mut cd, 8i32, h + 3i32, 0i32, filler)
+        }
+    }
+    // ZMax (south, z=15)
+    if door_conn_bldg_max(reg, f, info, zmax, false) {
+        cd_set_range(mut cd, 6i32, h, 15i32, h + 4i32, filler)
+        cd_set_range(mut cd, 9i32, h, 15i32, h + 4i32, filler)
+        cd_set(mut cd, 7i32, h, 15i32, filler)
+        cd_set(mut cd, 7i32, h + 1i32, 15i32, st.air)
+        cd_set(mut cd, 7i32, h + 2i32, 15i32, st.air)
+        cd_set(mut cd, 7i32, h + 3i32, 15i32, filler)
+        cd_set(mut cd, 8i32, h, 15i32, filler)
+        cd_set(mut cd, 8i32, h + 1i32, 15i32, st.air)
+        cd_set(mut cd, 8i32, h + 2i32, 15i32, st.air)
+        cd_set(mut cd, 8i32, h + 3i32, 15i32, filler)
+    } else if door_conn_outside(reg, f, info, zmax) && bi_conn_z(zmax, f + zmax.cellars) {
+        cd_set_range(mut cd, 6i32, h, 15i32, h + 4i32, filler)
+        cd_set_range(mut cd, 9i32, h, 15i32, h + 4i32, filler)
+        cd_set(mut cd, 7i32, h, 15i32, filler)
+        cd_set(mut cd, 7i32, h + 1i32, 15i32, st_door(st, dk, false, false, 2u8))
+        cd_set(mut cd, 7i32, h + 2i32, 15i32, st_door(st, dk, true, false, 2u8))
+        cd_set(mut cd, 7i32, h + 3i32, 15i32, filler)
+        cd_set(mut cd, 8i32, h, 15i32, filler)
+        cd_set(mut cd, 8i32, h + 1i32, 15i32, st_door(st, dk, false, true, 2u8))
+        cd_set(mut cd, 8i32, h + 2i32, 15i32, st_door(st, dk, true, true, 2u8))
+        cd_set(mut cd, 8i32, h + 3i32, 15i32, filler)
+    }
+}
+
+priv fn generate_corridors(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, xr: bool, zr: bool, mut rng: JavaRng) {
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    let cg: i32 = bi_city_ground(info)
+    let x: i32 = 0i32
+    while x < 16i32 {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            if (xr && z >= 7i32 && z <= 10i32) || (zr && x >= 7i32 && x <= 10i32) {
+                let h: i32 = info.ground_level - 6i32
+                let floor_b: u32 = if xr && z == 10i32 { st.rail_x } else if zr && x == 10i32 { st.rail_z } else { st.air }
+                let roof: u32 = cp_get(cp, cs.corridor_roof_char, mut rng, st.stone)
+                cd_set(mut cd, x, h, z, roof)
+                cd_set(mut cd, x, h + 1i32, z, floor_b)
+                cd_set(mut cd, x, h + 2i32, z, st.air)
+                cd_set(mut cd, x, h + 3i32, z, st.air)
+                if (xr && x == 7i32 && (z == 8i32 || z == 9i32)) || (zr && z == 7i32 && (x == 8i32 || x == 9i32)) {
+                    let gl: u32 = cp_get(cp, cs.corridor_glass_char, mut rng, st.glowstone)
+                    let gs: u32 = if cs.glowstone_char != 0u8 { cp_get(cp, cs.glowstone_char, mut rng, st.glowstone) } else { st.glowstone }
+                    cd_set(mut cd, x, h + 4i32, z, gl)
+                    cd_set(mut cd, x, h + 5i32, z, gs)
+                } else {
+                    cd_set(mut cd, x, h + 4i32, z, roof)
+                    cd_set(mut cd, x, h + 5i32, z, roof)
+                }
+            } else {
+                cd_set_range(mut cd, x, info.ground_level - 5i32, z, cg, dc.base_state)
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+// --- Buildings ---
+
+priv fn generate_building(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    let .Some(ba) = reg.buildings.get_view(info.building_idx.to_u64()) else { return }
+    let lowest: i32 = bi_bottom_y(info)
+    let cg: i32 = bi_city_ground(info)
+    let top_clear: i32 = cg + info.floors * FLOOR_HEIGHT
+    let do_water: bool = info.water_level > info.ground_level
+    let lt: LandscapeType = if info.outside { dc.outside_profile.landscape_type } else { dc.profile.landscape_type }
+    // Make room & foundation.
+    if lt == .Floating {
+        perlin_region_16(dc.bottom_noise, mut cd.buf_bottom, (info.cx * 16i32).to_f64(), (info.cz * 16i32).to_f64(), 0.5f64, 0.5f64, 1.0f64)
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                let vr: i32 = (cd.buf_bottom[(z * 16i32 + x).to_u64()] / 4.0f64).to_i32()
+                let lf: i32 = max_i32(cd.min_y + 1i32, lowest - 6i32 - vr)
+                cd_set_range(mut cd, x, lf, z, lowest, dc.base_state)
+                clear_range(mut cd, st, dc.liquid_state, info.water_level, x, z, lowest, top_clear, do_water)
+                z += 1i32
+            }
+            x += 1i32
+        }
+    } else if lt == .Space {
+        fill_to_ground(mut cd, st, cp, dc.base_state, lowest, cs.border_char, mut rng)
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                clear_range(mut cd, st, dc.liquid_state, info.water_level, x, z, lowest, top_clear, false)
+                z += 1i32
+            }
+            x += 1i32
+        }
+    } else {
+        let fdy: i32 = first_dry_y(info, dc.profile)
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                if x == 0i32 || x == 15i32 || z == 0i32 || z == 15i32 {
+                    let y: i32 = if lt == .Cavern || lt == .CavernSpheres { lowest - 10i32 } else {
+                        let sy: i32 = cd_surface_y(cd, st, x, z)
+                        let yy: i32 = if sy >= lowest { lowest - 3i32 } else { sy }
+                        if fdy > -100000i32 && lowest > fdy { min_i32(yy, fdy - 1i32) } else { yy }
+                    }
+                    set_palette_col(mut cd, st, cp, x, max_i32(cd.min_y + 1i32, y), z, lowest, cs.border_char, mut rng)
+                }
+                clear_range(mut cd, st, dc.liquid_state, info.water_level, x, z, lowest, top_clear, do_water)
+                z += 1i32
+            }
+            x += 1i32
+        }
+    }
+
+    let xmin: BuildingInfo = get_building_info(mut dc, reg, info.cx - 1i32, info.cz)
+    let xmax: BuildingInfo = get_building_info(mut dc, reg, info.cx + 1i32, info.cz)
+    let zmin: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz - 1i32)
+    let zmax: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz + 1i32)
+
+    let h: i32 = lowest
+    let f: i32 = -info.cellars
+    while f <= info.floors {
+        let idx: u64 = (f + info.cellars).to_u64()
+        let p1: u32 = if idx < info.floor_parts.len() { info.floor_parts[idx] } else { NONE_U32 }
+        if p1 != NONE_U32 {
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, p1, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+        }
+        if f < info.floors && ba.allow_doors {
+            generate_doors(mut cd, reg, st, cp, info, xmin, xmax, zmin, zmax, h + 1i32, f, mut rng)
+        }
+        h += FLOOR_HEIGHT
+        f += 1i32
+    }
+    if info.cellars > 0i32 && ba.allow_fillers {
+        let yn: i32 = min_i32(cg, bi_city_ground(zmin)) + 1i32
+        let ys: i32 = min_i32(cg, bi_city_ground(zmax)) + 1i32
+        let yw: i32 = min_i32(cg, bi_city_ground(xmin)) + 1i32
+        let ye: i32 = min_i32(cg, bi_city_ground(xmax)) + 1i32
+        let x: i32 = 0i32
+        while x < 16i32 {
+            set_palette_col(mut cd, st, cp, x, lowest, 0i32, yn, ba.filler, mut rng)
+            set_palette_col(mut cd, st, cp, x, lowest, 15i32, ys, ba.filler, mut rng)
+            x += 1i32
+        }
+        let z: i32 = 1i32
+        while z < 15i32 {
+            set_palette_col(mut cd, st, cp, 0i32, lowest, z, yw, ba.filler, mut rng)
+            set_palette_col(mut cd, st, cp, 15i32, lowest, z, ye, ba.filler, mut rng)
+            z += 1i32
+        }
+    }
+    if info.cellars >= 1i32 {
+        if has_x_corridor(mut dc, reg, xmin) {
+            let z: i32 = 7i32
+            while z <= 10i32 {
+        cd_set_range(mut cd, 0i32, info.ground_level - 5i32, z, info.ground_level - 2i32, st.air)
+        z += 1i32
+    }
+        }
+        if has_x_corridor(mut dc, reg, xmax) {
+            let z: i32 = 7i32
+            while z <= 10i32 {
+        cd_set_range(mut cd, 15i32, info.ground_level - 5i32, z, info.ground_level - 2i32, st.air)
+        z += 1i32
+    }
+        }
+        if has_z_corridor(mut dc, reg, zmin) {
+            let x: i32 = 7i32
+            while x <= 10i32 {
+        cd_set_range(mut cd, x, info.ground_level - 5i32, 0i32, info.ground_level - 2i32, st.air)
+        x += 1i32
+    }
+        }
+        if has_z_corridor(mut dc, reg, zmax) {
+            let x: i32 = 7i32
+            while x <= 10i32 {
+        cd_set_range(mut cd, x, info.ground_level - 5i32, 15i32, info.ground_level - 2i32, st.air)
+        x += 1i32
+    }
+        }
+    }
+    // Secondary overlay `parts2` (furniture/interiors/details).
+    h = lowest
+    f = -info.cellars
+    while f <= info.floors {
+        let idx: u64 = (f + info.cellars).to_u64()
+        let p2: u32 = if idx < info.floor_parts2.len() { info.floor_parts2[idx] } else { NONE_U32 }
+        if p2 != NONE_U32 {
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, p2, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+        }
+        h += FLOOR_HEIGHT
+        f += 1i32
+    }
+}
+
+// --- Streets, Parks, Borders, Vegetation ---
+
+priv fn street_parts_for(cs: CityStyleAsset, rt: PlannedRoadType) -> StreetParts {
+    if rt == .Primary && cs.has_large_parts { return street_parts_clone(cs.large_parts) }
+    if rt == .Tertiary && cs.has_tertiary_parts { return street_parts_clone(cs.tertiary_parts) }
+    street_parts_clone(cs.street_parts)
+}
+
+priv fn generate_street(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    let xr: bool = has_x_corridor(mut dc, reg, info)
+    let zr: bool = has_z_corridor(mut dc, reg, info)
+    if xr || zr {
+        generate_corridors(mut cd, dc, reg, st, cp, info, xr, zr, mut rng)
+    }
+    let xmin: BuildingInfo = get_building_info(mut dc, reg, info.cx - 1i32, info.cz)
+    let xmax: BuildingInfo = get_building_info(mut dc, reg, info.cx + 1i32, info.cz)
+    let zmin: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz - 1i32)
+    let zmax: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz + 1i32)
+    let can_do: bool = info.highway.x_level != info.city_level && info.highway.z_level != info.city_level
+        && info.rail.kind != .StationSurface
+        && (info.rail.kind != .StationExtSurface || info.rail.level < info.city_level)
+    let cg: i32 = bi_city_ground(info)
+    if can_do {
+        let h: i32 = cg
+        let slope: Option<Dir4> = get_street_slope_dir(mut dc, reg, info)
+        let elev: bool = is_elevated_park(mut dc, reg, info)
+        let stype: StreetType = info.street_type
+        if elev {
+            let eb: u32 = cp_get(cp, cs.park_elevation_char, mut rng, st.stone)
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+        cd_set(mut cd, x, h, z, eb)
+        z += 1i32
+    }
+                x += 1i32
+            }
+            if dc.profile.park_elevation { h += 1i32 }
+        } else if stype == .Park && !info.hier_open {
+            stype = .Normal
+        }
+        let sp: StreetParts = street_parts_for(cs, info.planned_road)
+        if stype == .Park {
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+                    let edge: bool = x == 0i32 || x == 15i32 || z == 0i32 || z == 15i32
+                    let b: u32 = if edge && dc.profile.park_border {
+                        cp_get(cp, cs.street_char, mut rng, st.stone)
+                    } else if cs.grass_char != 0u8 {
+                        cp_get(cp, cs.grass_char, mut rng, st.grass_block)
+                    } else {
+                        st.grass_block
+                    }
+                    cd_set(mut cd, x, h, z, b)
+                    z += 1i32
+                }
+                x += 1i32
+            }
+        } else if stype == .Full {
+            let pi: u32 = find_part_idx(reg, pick_part_name(sp.full, mut rng))
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, pi, .RotateNone, 0i32, h, 0i32, .Void, mut rng)
+        } else if slope is .Some(sd) {
+            let pi: u32 = find_part_idx(reg, pick_part_name(sp.stair, mut rng))
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, pi, dir4_rotation(sd), 0i32, h, 0i32, .Void, mut rng)
+        } else {
+            let is_pri: bool = info.planned_road == .Primary
+            let bx0: bool = get_bridge_part(mut dc, reg, xmin, .X) != NONE_U32
+            let bx1: bool = get_bridge_part(mut dc, reg, xmax, .X) != NONE_U32
+            let bz0: bool = get_bridge_part(mut dc, reg, zmin, .Z) != NONE_U32
+            let bz1: bool = get_bridge_part(mut dc, reg, zmax, .Z) != NONE_U32
+            let rx0: bool = has_road_connection(mut dc, reg, info, xmin)
+            let rx1: bool = has_road_connection(mut dc, reg, info, xmax)
+            let rz0: bool = has_road_connection(mut dc, reg, info, zmin)
+            let rz1: bool = has_road_connection(mut dc, reg, info, zmax)
+            let cw: bool = if is_pri { (rx0 && xmin.planned_road == .Primary) || bx0 } else { rx0 || bx0 }
+            let ce: bool = if is_pri { (rx1 && xmax.planned_road == .Primary) || bx1 } else { rx1 || bx1 }
+            let cn: bool = if is_pri { (rz0 && zmin.planned_road == .Primary) || bz0 } else { rz0 || bz0 }
+            let cs_b: bool = if is_pri { (rz1 && zmax.planned_road == .Primary) || bz1 } else { rz1 || bz1 }
+            let cnt: i32 = (if cw { 1i32 } else { 0i32 }) + (if ce { 1i32 } else { 0i32 }) + (if cn { 1i32 } else { 0i32 }) + (if cs_b { 1i32 } else { 0i32 })
+            let tr: Transform = .RotateNone
+            let pname: str = ""
+            if cnt == 0i32 {
+                pname = pick_part_name(sp.none, mut rng)
+            } else if cnt == 1i32 {
+                pname = pick_part_name(sp.end, mut rng)
+                tr = if cw { .RotateNone } else if ce { .Rotate180 } else if cn { .Rotate90 } else { .Rotate270 }
+            } else if cnt == 2i32 {
+                if cw == ce || cn == cs_b {
+                    pname = pick_part_name(sp.straight, mut rng)
+                    tr = if cw { .RotateNone } else { .Rotate90 }
+                } else {
+                    pname = pick_part_name(sp.bend, mut rng)
+                    tr = if cw && cn { .RotateNone } else if cw && cs_b { .Rotate270 } else if ce && cn { .Rotate90 } else { .Rotate180 }
+                }
+            } else if cnt == 3i32 {
+                pname = pick_part_name(sp.t, mut rng)
+                tr = if !cw { .Rotate90 } else if !ce { .Rotate270 } else if !cn { .Rotate180 } else { .RotateNone }
+            } else {
+                pname = pick_part_name(sp.all, mut rng)
+            }
+            let pi: u32 = find_part_idx(reg, pname)
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, pi, tr, 0i32, h, 0i32, .Void, mut rng)
+            if is_pri && !sp.connector.is_empty() {
+                let cpi: u32 = find_part_idx(reg, pick_part_name(sp.connector, mut rng))
+                if rx0 && xmin.planned_road != .Primary { let _ = generate_part(mut cd, dc, reg, st, cp, info, cpi, .RotateNone, 0i32, h, 0i32, .Void, mut rng) }
+                if rx1 && xmax.planned_road != .Primary { let _ = generate_part(mut cd, dc, reg, st, cp, info, cpi, .Rotate180, 0i32, h, 0i32, .Void, mut rng) }
+                if rz0 && zmin.planned_road != .Primary { let _ = generate_part(mut cd, dc, reg, st, cp, info, cpi, .Rotate90, 0i32, h, 0i32, .Void, mut rng) }
+                if rz1 && zmax.planned_road != .Primary { let _ = generate_part(mut cd, dc, reg, st, cp, info, cpi, .Rotate270, 0i32, h, 0i32, .Void, mut rng) }
+            }
+        }
+        h += 1i32
+        if slope is .None {
+            if stype == .Park && info.park_idx != NONE_U32 {
+                let _ = generate_part(mut cd, dc, reg, st, cp, info, info.park_idx, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+            } else if stype != .Park && info.fountain_idx != NONE_U32 {
+                let _ = generate_part(mut cd, dc, reg, st, cp, info, info.fountain_idx, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+            }
+            // Random leaf piles against adjacent buildings.
+            let p: view LostCityProfile = if info.outside { dc.outside_profile } else { dc.profile }
+            if p.chance_of_random_leafblocks > 0.0f32 && p.thickness_of_random_leafblocks > 0i32 && !p.avoid_foliage {
+                let vrng: JavaRng = jrng_new(chunk_seed(dc.seed ^ 377u64, info.cx, info.cz, 132897987541u64, 341873128712u64))
+                let th: i32 = min_i32(7i32, p.thickness_of_random_leafblocks)
+                if xmin.has_building {
+                    let x: i32 = 0i32
+                    while x < th {
+                        let v: f32 = clamp_f32(p.chance_of_random_leafblocks * (th + 1i32 - x).to_f32(), 0.0f32, 0.8f32)
+                        let z: i32 = 0i32
+                        while z < 16i32 {
+                            let yy: i32 = h
+                            let c: i32 = 0i32
+                            while jrng_next_f32(mut vrng) < v && c < 8i32 {
+                                if st_is_air(st, cd_get(cd, x, yy, z, st.air)) { cd_set(mut cd, x, yy, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng)) }
+                                yy += 1i32
+                                c += 1i32
+                            }
+                            z += 1i32
+                        }
+                        x += 1i32
+                    }
+                }
+                if xmax.has_building {
+                    let x: i32 = 16i32 - th
+                    while x < 16i32 {
+                        let v: f32 = clamp_f32(p.chance_of_random_leafblocks * (x - 15i32 + th + 1i32).to_f32(), 0.0f32, 0.8f32)
+                        let z: i32 = 0i32
+                        while z < 16i32 {
+                            let yy: i32 = h
+                            let c: i32 = 0i32
+                            while jrng_next_f32(mut vrng) < v && c < 8i32 {
+                                if st_is_air(st, cd_get(cd, x, yy, z, st.air)) { cd_set(mut cd, x, yy, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng)) }
+                                yy += 1i32
+                                c += 1i32
+                            }
+                            z += 1i32
+                        }
+                        x += 1i32
+                    }
+                }
+                if zmin.has_building {
+                    let z: i32 = 0i32
+                    while z < th {
+                        let v: f32 = clamp_f32(p.chance_of_random_leafblocks * (th + 1i32 - z).to_f32(), 0.0f32, 0.8f32)
+                        let x: i32 = 0i32
+                        while x < 16i32 {
+                            let yy: i32 = h
+                            let c: i32 = 0i32
+                            while jrng_next_f32(mut vrng) < v && c < 8i32 {
+                                if st_is_air(st, cd_get(cd, x, yy, z, st.air)) { cd_set(mut cd, x, yy, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng)) }
+                                yy += 1i32
+                                c += 1i32
+                            }
+                            x += 1i32
+                        }
+                        z += 1i32
+                    }
+                }
+                if zmax.has_building {
+                    let z: i32 = 16i32 - th
+                    while z < 16i32 {
+                        let v: f32 = clamp_f32(p.chance_of_random_leafblocks * (z - 15i32 + th + 1i32).to_f32(), 0.0f32, 0.8f32)
+                        let x: i32 = 0i32
+                        while x < 16i32 {
+                            let yy: i32 = h
+                            let c: i32 = 0i32
+                            while jrng_next_f32(mut vrng) < v && c < 8i32 {
+                                if st_is_air(st, cd_get(cd, x, yy, z, st.air)) { cd_set(mut cd, x, yy, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng)) }
+                                yy += 1i32
+                                c += 1i32
+                            }
+                            x += 1i32
+                        }
+                        z += 1i32
+                    }
+                }
+            }
+            // Building front awnings/porches.
+            if has_front_part_from(reg, info, xmin) {
+                let acp: CompiledPalette = compile_info_palette(reg, st, xmin)
+                let _ = generate_part(mut cd, dc, reg, st, acp, info, xmin.front_idx, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+            }
+            if has_front_part_from(reg, info, zmin) {
+                let acp: CompiledPalette = compile_info_palette(reg, st, zmin)
+                let _ = generate_part(mut cd, dc, reg, st, acp, info, zmin.front_idx, .Rotate90, 0i32, h, 0i32, .Air, mut rng)
+            }
+            if has_front_part_from(reg, info, xmax) {
+                let acp: CompiledPalette = compile_info_palette(reg, st, xmax)
+                let _ = generate_part(mut cd, dc, reg, st, acp, info, xmax.front_idx, .Rotate180, 0i32, h, 0i32, .Air, mut rng)
+            }
+            if has_front_part_from(reg, info, zmax) {
+                let acp: CompiledPalette = compile_info_palette(reg, st, zmax)
+                let _ = generate_part(mut cd, dc, reg, st, acp, info, zmax.front_idx, .Rotate270, 0i32, h, 0i32, .Air, mut rng)
+            }
+        }
+    }
+    // Retaining-wall borders along edges dropping to lower city or non-city chunks.
+    let wall: u32 = cp_get(cp, cs.wall_char, mut rng, st.cobblestone)
+    let dirs: [Dir4; 4] = [.XMin, .XMax, .ZMin, .ZMax]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let d: Dir4 = dirs[di]
+        let (dx, dz) = dir4_step(d)
+        let adj: BuildingInfo = get_building_info(mut dc, reg, info.cx + dx, info.cz + dz)
+        let need: bool = if !adj.is_city { adj.city_level <= info.city_level }
+            else if adj.has_building { adj.city_level + adj.floors < info.city_level }
+            else { adj.city_level < info.city_level }
+        if need {
+            let has_br: bool = get_bridge_part(mut dc, reg, adj, dir4_orient(d)) != NONE_U32
+            let i: i32 = 0i32
+            while i < 16i32 {
+                let x: i32 = if d == .XMin { 0i32 } else if d == .XMax { 15i32 } else { i }
+                let z: i32 = if d == .ZMin { 0i32 } else if d == .ZMax { 15i32 } else { i }
+                let open_edge: bool = has_br && i >= 3i32 && i <= 12i32
+                set_palette_col(mut cd, st, cp, x, max_i32(cd.min_y + 1i32, cg - 6i32), z, cg + (if open_edge { 0i32 } else { 1i32 }), cs.border_char, mut rng)
+                if can_do && !open_edge && (adj.is_city || info.city_level > 0i32) {
+                    cd_set(mut cd, x, cg + 1i32, z, wall)
+                }
+                i += 1i32
+            }
+        }
+        di += 1u64
+    }
+}
+
+// --- Bridges, Highways, Railways, Monorails, Spheres, Scattered, Stuff ---
+
+priv fn generate_bridges(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if info.highway.x_level == 0i32 || info.highway.z_level == 0i32 { return }
+    let bx: u32 = get_bridge_part(mut dc, reg, info, .X)
+    let orient: Orient = if bx != NONE_U32 { .X } else { .Z }
+    let bt: u32 = if bx != NONE_U32 { bx } else { get_bridge_part(mut dc, reg, info, .Z) }
+    if bt == NONE_U32 { return }
+    let bl: i32 = if dc.street_mode == .HierarchicalGridV1 { dc.profile.groundlevel } else { dc.profile.groundlevel + 1i32 }
+    let tr: Transform = if orient == .X { .RotateNone } else { .Mirror90X }
+    let _ = generate_part(mut cd, dc, reg, st, cp, info, bt, tr, 0i32, bl, 0i32, .Air, mut rng)
+    if dc.profile.bridge_supports && dc.worldstyle_idx != NONE_U32 {
+        let .Some(ws) = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) else { return }
+        let sup_ch: u8 = if reg.parts[bt.to_u64()].meta_support != 0u8 { reg.parts[bt.to_u64()].meta_support } else { ws.bridge_support }
+        if !ws.bridge_support_part.is_empty() {
+            let sp: u32 = find_part_idx(reg, ws.bridge_support_part)
+            generate_support_part(mut cd, reg, st, cp, sp, tr, bl - 1i32, mut rng)
+        } else if sup_ch != 0u8 {
+            let sup: u32 = cp_get(cp, sup_ch, mut rng, st.stone)
+            let y: i32 = bl - 1i32
+            let lo: i32 = max_i32(cd.min_y + 1i32, bl - 40i32)
+            while y >= lo && st_is_empty(st, cd_get(cd, 7i32, y, 7i32, st.air)) {
+                cd_set(mut cd, 7i32, y, 7i32, sup)
+                cd_set(mut cd, 7i32, y, 8i32, sup)
+                cd_set(mut cd, 8i32, y, 7i32, sup)
+                cd_set(mut cd, 8i32, y, 8i32, sup)
+                y -= 1i32
+            }
+        }
+    }
+}
+
+priv fn gen_hw_pillar(mut cd: ChunkDriver, st: StateTable, sup: u32, tr: Transform, hgl: i32, lx: i32, lz: i32) {
+    let rx: i32 = transform_x(tr, lx, lz)
+    let rz: i32 = transform_z(tr, lx, lz)
+    let y: i32 = hgl - 1i32
+    let cnt: i32 = 0i32
+    while cnt < 48i32 && y > cd.min_y && st_is_empty(st, cd_get(cd, rx, y, rz, st.air)) {
+        cd_set(mut cd, rx, y, rz, sup)
+        y -= 1i32
+        cnt += 1i32
+    }
+}
+
+priv fn gen_hw_one(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, level: i32, tr: Transform, kind: u8, in_city_open: bool, mut rng: JavaRng) {
+    // kind: 0=straight, 1=crossing, 2=bend, 3=t
+    if dc.worldstyle_idx == NONE_U32 { return }
+    let wsi: u64 = dc.worldstyle_idx.to_u64()
+    if wsi >= reg.worldstyles.len() { return }
+    let hgl: i32 = info.ground_level + level * FLOOR_HEIGHT
+    let surf: i32 = cd_surface_y(cd, st, 8i32, 8i32)
+    let is_tunnel: bool = !info.is_city && surf > hgl + 8i32
+    let pname: str = if is_tunnel {
+        if kind == 1u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.tunnel_bi, mut rng) }
+        else if kind == 2u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.tunnel_bend, mut rng) }
+        else if kind == 3u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.tunnel_t, mut rng) }
+        else { pick_part_name(reg.worldstyles[wsi].highway_parts.tunnel, mut rng) }
+    } else if in_city_open {
+        if kind == 1u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.open_bi, mut rng) }
+        else if kind == 2u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.open_bend, mut rng) }
+        else if kind == 3u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.open_t, mut rng) }
+        else { pick_part_name(reg.worldstyles[wsi].highway_parts.open, mut rng) }
+    } else {
+        if kind == 1u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.bridge_bi, mut rng) }
+        else if kind == 2u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.bridge_bend, mut rng) }
+        else if kind == 3u8 { pick_part_name(reg.worldstyles[wsi].highway_parts.bridge_t, mut rng) }
+        else { pick_part_name(reg.worldstyles[wsi].highway_parts.bridge, mut rng) }
+    }
+    let pi: u32 = find_part_idx(reg, pname)
+    if pi == NONE_U32 { return }
+    let top: i32 = generate_part(mut cd, dc, reg, st, cp, info, pi, tr, 0i32, hgl, 0i32, .WaterLevel, mut rng)
+    if !is_tunnel && !profile_is_cavern(dc.profile) {
+        let do_w: bool = info.water_level > info.ground_level
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                clear_range(mut cd, st, dc.liquid_state, info.water_level, x, z, top, top + 12i32, do_w)
+                z += 1i32
+            }
+            x += 1i32
+        }
+    }
+    if dc.profile.highway_supports && !is_tunnel {
+        if !reg.worldstyles[wsi].highway_support_part.is_empty() {
+            generate_support_part(mut cd, reg, st, cp, find_part_idx(reg, reg.worldstyles[wsi].highway_support_part), tr, hgl - 1i32, mut rng)
+        } else if reg.worldstyles[wsi].highway_support != 0u8 {
+            let sup: u32 = cp_get(cp, reg.worldstyles[wsi].highway_support, mut rng, st.stone)
+            gen_hw_pillar(mut cd, st, sup, tr, hgl, 0i32, 0i32)
+            gen_hw_pillar(mut cd, st, sup, tr, hgl, 0i32, 15i32)
+            if kind == 2u8 || kind == 3u8 {
+                gen_hw_pillar(mut cd, st, sup, tr, hgl, 15i32, 0i32)
+            }
+        }
+    }
+}
+
+priv fn generate_highways(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    let lx: i32 = info.highway.x_level
+    let lz: i32 = info.highway.z_level
+    if lx < 0i32 && lz < 0i32 { return }
+    let open: bool = info.is_city
+    if lx == lz && lx >= 0i32 {
+        let m: u8 = info.highway.conn_mask
+        let n: bool = (m & HW_CONN_N) != 0u8
+        let e: bool = (m & HW_CONN_E) != 0u8
+        let s: bool = (m & HW_CONN_S) != 0u8
+        let w: bool = (m & HW_CONN_W) != 0u8
+        let cnt: i32 = (if n { 1i32 } else { 0i32 }) + (if e { 1i32 } else { 0i32 }) + (if s { 1i32 } else { 0i32 }) + (if w { 1i32 } else { 0i32 })
+        if cnt == 2i32 && !((n && s) || (w && e)) {
+            let tr: Transform = if w && s { .RotateNone } else if n && w { .Rotate90 } else if n && e { .Rotate180 } else { .Rotate270 }
+            gen_hw_one(mut cd, dc, reg, st, cp, info, lx, tr, 2u8, open, mut rng)
+        } else if cnt == 3i32 {
+            let tr: Transform = if !n { .RotateNone } else if !e { .Rotate90 } else if !s { .Rotate180 } else { .Rotate270 }
+            gen_hw_one(mut cd, dc, reg, st, cp, info, lx, tr, 3u8, open, mut rng)
+        } else {
+            gen_hw_one(mut cd, dc, reg, st, cp, info, lx, .RotateNone, 1u8, open, mut rng)
+        }
+    } else {
+        if lx >= 0i32 && lz >= 0i32 && lz < lx {
+            gen_hw_one(mut cd, dc, reg, st, cp, info, lz, .Rotate90, 0u8, open, mut rng)
+            gen_hw_one(mut cd, dc, reg, st, cp, info, lx, .RotateNone, 0u8, open, mut rng)
+        } else {
+            if lx >= 0i32 { gen_hw_one(mut cd, dc, reg, st, cp, info, lx, .RotateNone, 0u8, open, mut rng) }
+            if lz >= 0i32 { gen_hw_one(mut cd, dc, reg, st, cp, info, lz, .Rotate90, 0u8, open, mut rng) }
+        }
+    }
+}
+
+priv fn generate_railways(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if dc.worldstyle_idx == NONE_U32 { return }
+    let wsi: u64 = dc.worldstyle_idx.to_u64()
+    if wsi >= reg.worldstyles.len() { return }
+    let ri: RailChunkInfo = info.rail
+    if ri.kind == .None { return }
+    let h: i32 = info.ground_level + ri.level * FLOOR_HEIGHT
+    let tr: Transform = .RotateNone
+    let needs_stairs: bool = false
+    let clear_upper: bool = false
+    let pname: str = match ri.kind {
+        .StationSurface => {
+            clear_upper = true
+            if ri.level < info.city_level { pick_part_name(reg.worldstyles[wsi].railway_parts.station_underground, mut rng) }
+            else if ri.open_roof { pick_part_name(reg.worldstyles[wsi].railway_parts.station_open_roof, mut rng) }
+            else { pick_part_name(reg.worldstyles[wsi].railway_parts.station_open, mut rng) }
+        },
+        .StationExtSurface => {
+            clear_upper = true
+            if ri.level < info.city_level { pick_part_name(reg.worldstyles[wsi].railway_parts.station_underground, mut rng) }
+            else { pick_part_name(reg.worldstyles[wsi].railway_parts.station_open, mut rng) }
+        },
+        .StationUnderground => {
+            needs_stairs = true
+            pick_part_name(reg.worldstyles[wsi].railway_parts.station_underground_stairs, mut rng)
+        },
+        .StationExtUnderground => pick_part_name(reg.worldstyles[wsi].railway_parts.station_underground, mut rng),
+        .RailsEndHere => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_horizontal_end, mut rng)
+        },
+        .Horizontal => {
+            let lq: u32 = dc.liquid_state
+            let wet: bool = cd_get(cd, 3i32, h + 2i32, 3i32, st.air) == lq && cd_get(cd, 12i32, h + 2i32, 12i32, st.air) == lq && cd_get(cd, 3i32, h + 4i32, 7i32, st.air) == lq
+            if wet { pick_part_name(reg.worldstyles[wsi].railway_parts.rails_horizontal_water, mut rng) }
+            else { pick_part_name(reg.worldstyles[wsi].railway_parts.rails_horizontal, mut rng) }
+        },
+        .Vertical => {
+            if ri.dir == .East { tr = .MirrorX }
+            let lq: u32 = dc.liquid_state
+            let wet: bool = cd_get(cd, 3i32, h + 2i32, 3i32, st.air) == lq && cd_get(cd, 12i32, h + 2i32, 12i32, st.air) == lq
+            if wet { pick_part_name(reg.worldstyles[wsi].railway_parts.rails_vertical_water, mut rng) }
+            else { pick_part_name(reg.worldstyles[wsi].railway_parts.rails_vertical, mut rng) }
+        },
+        .ThreeSplit => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_3split, mut rng)
+        },
+        .DownTwoFromSurface => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_down2, mut rng)
+        },
+        .DownFurther => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_down2, mut rng)
+        },
+        .DownOneFromSurface => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_down1, mut rng)
+        },
+        .DoubleBend => {
+            if ri.dir == .East { tr = .MirrorX }
+            pick_part_name(reg.worldstyles[wsi].railway_parts.rails_bend, mut rng)
+        },
+        _ => pick_part_name(reg.worldstyles[wsi].railway_parts.rails_flat, mut rng),
+    }
+    let pi: u32 = find_part_idx(reg, pname)
+    let top: i32 = generate_part(mut cd, dc, reg, st, cp, info, pi, tr, 0i32, h, 0i32, .Air, mut rng)
+    if clear_upper {
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                cd_set_range(mut cd, x, top, z, top + 8i32, st.air)
+                z += 1i32
+            }
+            x += 1i32
+        }
+    }
+    let rch: u8 = if info.citystyle_idx != NONE_U32 { reg.citystyles[info.citystyle_idx.to_u64()].rail_main_char } else { 'y' }
+    let rmain: u32 = cp_get(cp, rch, mut rng, st.stone)
+    // Tunnel side-doorways to adjacent railway dungeons.
+    if ri.kind == .Horizontal {
+        let zmin: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz - 1i32)
+        if zmin.rail_dungeon_idx != NONE_U32 {
+            let z: i32 = 0i32
+            while z < 4i32 {
+                cd_set(mut cd, 6i32, h + 1i32, z, rmain)
+                cd_set(mut cd, 7i32, h + 1i32, z, rmain)
+                cd_set_range(mut cd, 6i32, h + 2i32, z, h + 4i32, st.air)
+                cd_set_range(mut cd, 7i32, h + 2i32, z, h + 4i32, st.air)
+                z += 1i32
+            }
+        }
+        let zmax: BuildingInfo = get_building_info(mut dc, reg, info.cx, info.cz + 1i32)
+        if zmax.rail_dungeon_idx != NONE_U32 {
+            let z: i32 = 11i32
+            while z < 16i32 {
+                cd_set(mut cd, 6i32, h + 1i32, z, rmain)
+                cd_set(mut cd, 7i32, h + 1i32, z, rmain)
+                cd_set_range(mut cd, 6i32, h + 2i32, z, h + 4i32, st.air)
+                cd_set_range(mut cd, 7i32, h + 2i32, z, h + 4i32, st.air)
+                z += 1i32
+            }
+        }
+    }
+    // Trim unused tracks when `rails < 3`.
+    if ri.rails < 3i32 && (ri.kind == .Horizontal || rail_is_station(ri.kind)) {
+        let x: i32 = 0i32
+        while x < 16i32 {
+            if ri.rails == 1i32 {
+                cd_set(mut cd, x, h + 1i32, 5i32, rmain)
+                cd_set(mut cd, x, h + 1i32, 9i32, rmain)
+            } else {
+                cd_set(mut cd, x, h + 1i32, 7i32, rmain)
+            }
+            x += 1i32
+        }
+    }
+    if needs_stairs {
+        let sc_nm: str = pick_part_name(reg.worldstyles[wsi].railway_parts.station_staircase, mut rng)
+        let sc_i: u32 = find_part_idx(reg, sc_nm)
+        let lv: i32 = ri.level + 1i32
+        while lv < info.city_level {
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, sc_i, .RotateNone, 0i32, info.ground_level + lv * FLOOR_HEIGHT, 0i32, .Air, mut rng)
+            lv += 1i32
+        }
+        let ss_nm: str = pick_part_name(reg.worldstyles[wsi].railway_parts.station_staircase_surface, mut rng)
+        let ss_i: u32 = find_part_idx(reg, ss_nm)
+        let _ = generate_part(mut cd, dc, reg, st, cp, info, ss_i, .RotateNone, 0i32, bi_city_ground(info), 0i32, .Air, mut rng)
+    }
+}
+
+priv fn generate_rail_dungeon(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if info.rail_dungeon_idx == NONE_U32 { return }
+    let rn: RailChunkInfo = get_rail_info(mut dc, reg, info.cx, info.cz - 1i32)
+    let rs: RailChunkInfo = get_rail_info(mut dc, reg, info.cx, info.cz + 1i32)
+    let adj: RailChunkInfo = if rn.kind == .Horizontal { rn } else { rs }
+    if adj.kind == .Horizontal {
+        let h: i32 = info.ground_level + adj.level * FLOOR_HEIGHT
+        let _ = generate_part(mut cd, dc, reg, st, cp, info, info.rail_dungeon_idx, .RotateNone, 0i32, h, 0i32, .Air, mut rng)
+    }
+}
+
+priv fn generate_monorails(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if dc.worldstyle_idx == NONE_U32 { return }
+    let .Some(ws) = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) else { return }
+    let hz: bool = has_horiz_monorail(mut dc, reg, info.cx, info.cz)
+    let vt: bool = has_vert_monorail(mut dc, reg, info.cx, info.cz)
+    if !hz && !vt { return }
+    let my: i32 = dc.profile.groundlevel + dc.profile.citysphere_monorail_height_offset
+    if hz && vt {
+        if !sphere_intersects(mut dc, reg, info.cx, info.cz) {
+            let _ = generate_part(mut cd, dc, reg, st, cp, info, find_part_idx(reg, ws.monorail_parts.both), .RotateNone, 0i32, my, 0i32, .WaterLevel, mut rng)
+        }
+        return
+    }
+    let tr: Transform = if hz { .Rotate90 } else { .RotateNone }
+    let pname: str = ws.monorail_parts.vertical.clone()
+    if sphere_fully_inside(mut dc, reg, info.cx, info.cz) {
+        let bch: u8 = if info.citystyle_idx != NONE_U32 { reg.citystyles[info.citystyle_idx.to_u64()].border_char } else { 'y' }
+        if has_non_station_monorail(mut dc, reg, info.cx - 1i32, info.cz) { tr = .Mirror90X }
+        else if has_non_station_monorail(mut dc, reg, info.cx + 1i32, info.cz) { tr = .Rotate90 }
+        else if has_non_station_monorail(mut dc, reg, info.cx, info.cz - 1i32) { tr = .RotateNone }
+        else if has_non_station_monorail(mut dc, reg, info.cx, info.cz + 1i32) { tr = .MirrorZ }
+        else { return }
+        fill_to_ground(mut cd, st, cp, dc.base_state, my, bch, mut rng)
+        pname = ws.monorail_parts.station.clone()
+    }
+    let _ = generate_part(mut cd, dc, reg, st, cp, info, find_part_idx(reg, pname), tr, 0i32, my, 0i32, .WaterLevel, mut rng)
+}
+
+priv fn generate_spheres(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if !dc_uses_spheres(dc) { return }
+    let sp: CitySphere = get_city_sphere(mut dc, reg, info.cx, info.cz)
+    if sp.enabled && sp.radius > 3.0f32 {
+        let cinfo: BuildingInfo = get_building_info(mut dc, reg, sp.center_cx, sp.center_cz)
+        let ccp: CompiledPalette = compile_info_palette(reg, st, cinfo)
+        let srng: JavaRng = jrng_new(chunk_seed(dc.seed, sp.center_cx, sp.center_cz, 837971201u64, 961744153u64))
+        let gch: u8 = if cinfo.citystyle_idx != NONE_U32 { reg.citystyles[cinfo.citystyle_idx.to_u64()].sphere_glass_char } else { 'Z' }
+        let sch: u8 = if cinfo.citystyle_idx != NONE_U32 { reg.citystyles[cinfo.citystyle_idx.to_u64()].sphere_border_char } else { '9' }
+        let glass: u32 = cp_get(ccp, gch, mut srng, st.stone)
+        let side: u32 = cp_get(ccp, sch, mut srng, st.stone)
+        let rad: i32 = sp.radius.to_i32()
+        let sqr: f64 = (rad * rad).to_f64()
+        let sqr_in: f64 = ((rad - 2i32) * (rad - 2i32)).to_f64()
+        let sqr_out: f64 = ((rad + 2i32) * (rad + 2i32)).to_f64()
+        let lcx: i32 = sp.pos_x - info.cx * 16i32
+        let lcz: i32 = sp.pos_z - info.cz * 16i32
+        let cy: i32 = dc.profile.groundlevel
+        let max_excl: i32 = cd_max_y_excl(cd)
+        let min_y: i32 = max_i32(cd.min_y + 1i32, cy - rad - 1i32)
+        let max_y: i32 = min_i32(max_excl, cy + rad + 1i32)
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let dxdx: f64 = ((x - lcx) * (x - lcx)).to_f64()
+            let z: i32 = 0i32
+            while z < 16i32 {
+                let dzdz: f64 = ((z - lcz) * (z - lcz)).to_f64()
+                if dxdx + dzdz <= sqr {
+                    let bottom: i32 = 1000000i32
+                    let y: i32 = min_y
+                    while y <= cy {
+                        let dy: f64 = (y - cy).to_f64()
+                        let sd: f64 = dxdx + dy * dy + dzdz
+                        if sd <= sqr && sd >= sqr_in {
+                            if y < bottom { bottom = y - 1i32 }
+                            cd_set(mut cd, x, y, z, side)
+                        }
+                        y += 1i32
+                    }
+                    y = cy + 1i32
+                    while y < max_y {
+                        let dy: f64 = (y - cy).to_f64()
+                        let sd: f64 = dxdx + dy * dy + dzdz
+                        if sd <= sqr {
+                            if sd >= sqr_in { cd_set(mut cd, x, y, z, glass) }
+                        } else {
+                            if dc.profile.citysphere_clearabove > 0i32 {
+                                cd_set_range(mut cd, x, y, z, min_i32(max_excl, y + dc.profile.citysphere_clearabove), st.air)
+                            }
+                            if dc.profile.citysphere_clearbelow > 0i32 && bottom < 1000000i32 {
+                                cd_set_range(mut cd, x, max_i32(cd.min_y, bottom - dc.profile.citysphere_clearbelow), z, bottom + 1i32, st.air)
+                            }
+                            break
+                        }
+                        y += 1i32
+                    }
+                } else if dxdx + dzdz <= sqr_out && profile_is_space(dc.profile) {
+                    cd_set_range(mut cd, x, min_y, z, max_y, st.air)
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+    }
+    if profile_is_space(dc.profile) {
+        generate_monorails(mut cd, mut dc, reg, st, cp, info, mut rng)
+    }
+}
+
+priv fn generate_scattered(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if dc.worldstyle_idx == NONE_U32 || info.is_city || highway_any(info.highway) || rail_is_surface(info.rail.kind) { return }
+    let .Some(ws) = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) else { return }
+    if !ws.scattered.enabled || dc.profile.scattered_chance_multiplier <= 0.0f32 { return }
+    let asz: i32 = ws.scattered.area_size
+    let acx: i32 = floor_div_i32(info.cx, asz)
+    let acz: i32 = floor_div_i32(info.cz, asz)
+    let sr: JavaRng = jrng_new(chunk_seed(dc.seed, acx, acz, 456789123u64, 987654321u64))
+    if jrng_next_f32(mut sr) >= ws.scattered.chance * dc.profile.scattered_chance_multiplier { return }
+    let tx: i32 = acx * asz + jrng_next_int(mut sr, asz)
+    let tz: i32 = acz * asz + jrng_next_int(mut sr, asz)
+    let bm: BiomeKind = dc_biome(dc, tx, tz)
+    let near_hw: bool = highway_any(get_highway_info(mut dc, reg, tx - 1i32, tz))
+        || highway_any(get_highway_info(mut dc, reg, tx + 1i32, tz))
+        || highway_any(get_highway_info(mut dc, reg, tx, tz - 1i32))
+        || highway_any(get_highway_info(mut dc, reg, tx, tz + 1i32))
+    let total_w: i32 = ws.scattered.weight_none
+    let i: u64 = 0u64
+    while i < ws.scattered.list.len() {
+        let .Some(rf) = ws.scattered.list.get_view(i) else { break }
+        if (!rf.near_highway || near_hw) && biome_matches(rf.biomes, bm) {
+            total_w += rf.weight
+        }
+        i += 1u64
+    }
+    if total_w <= ws.scattered.weight_none { return }
+    let roll: i32 = jrng_next_int(mut sr, total_w) - ws.scattered.weight_none
+    if roll < 0i32 { return }
+    let chosen: str = ""
+    let max_hd: i32 = 10i32
+    i = 0u64
+    while i < ws.scattered.list.len() {
+        let .Some(rf) = ws.scattered.list.get_view(i) else { break }
+        if (!rf.near_highway || near_hw) && biome_matches(rf.biomes, bm) {
+            roll -= rf.weight
+            if roll < 0i32 {
+                chosen = rf.name.clone()
+                max_hd = rf.max_height_diff
+                break
+            }
+        }
+        i += 1u64
+    }
+    let .Some(si) = reg.scattered_idx.lookup(norm_lc_id(chosen)) else { return }
+    let .Some(sa) = reg.scattered.get_view(si.to_u64()) else { return }
+    let b_name: str = ""
+    if !sa.multibuilding.is_empty() {
+        let .Some(mi) = reg.multi_idx.lookup(norm_lc_id(sa.multibuilding)) else { return }
+        let .Some(mb) = reg.multibuildings.get_view(mi.to_u64()) else { return }
+        if info.cx < tx || info.cx >= tx + mb.dim_x || info.cz < tz || info.cz >= tz + mb.dim_z { return }
+        b_name = multi_building_at(mb, info.cx - tx, info.cz - tz)
+    } else {
+        if info.cx != tx || info.cz != tz || sa.buildings.is_empty() { return }
+        b_name = sa.buildings[jrng_next_int(mut sr, sa.buildings.len().to_i32()).to_u64()].clone()
+    }
+    let bi: u32 = find_building_idx(reg, b_name)
+    if bi == NONE_U32 { return }
+    let h0: i32 = cd_surface_y(cd, st, 2i32, 2i32)
+    let h1: i32 = cd_surface_y(cd, st, 13i32, 2i32)
+    let h2: i32 = cd_surface_y(cd, st, 2i32, 13i32)
+    let h3: i32 = cd_surface_y(cd, st, 13i32, 13i32)
+    let hmin: i32 = min_i32(min_i32(h0, h1), min_i32(h2, h3))
+    let hmax: i32 = max_i32(max_i32(h0, h1), max_i32(h2, h3))
+    if hmax - hmin > max_hd { return }
+    let base_y: i32 = if sa.terrain_height == "ocean" { info.water_level }
+        else if sa.terrain_height == "lowest" { hmin }
+        else if sa.terrain_height == "average" { (h0 + h1 + h2 + h3) / 4i32 }
+        else { hmax }
+    let oy: i32 = base_y + sa.height_offset
+    let .Some(ba) = reg.buildings.get_view(bi.to_u64()) else { return }
+    let scp: CompiledPalette = if ba.local_palette_idx != NONE_U32 {
+        let c: CompiledPalette = cp_clone(cp)
+        let one: [u32; 1] = [ba.local_palette_idx]
+        cp_add_palettes(mut c, reg, st, one)
+        c
+    } else {
+        cp_clone(cp)
+    }
+    let nf: i32 = if ba.max_floors >= 0i32 { ba.max_floors } else { 1i32 }
+    let qr: QualityRng = qrng_new(chunk_seed(dc.seed, tx, tz, 11111u64, 22223u64))
+    let f: i32 = 0i32
+    while f <= nf {
+        let cctx: ConditionCtx = ConditionCtx {
+            level: f, floor: f, floors_below: 0i32, floors_above: nf,
+            part: "<none>", below_part: "<none>", building: ba.short_name.clone(),
+            biome: biome_kind_id(bm), cx: info.cx, cz: info.cz, is_building: true, is_sphere: false,
+        }
+        let pn: str = building_pick_part(ba.parts, cctx, mut qr)
+        let pi: u32 = find_part_idx(reg, pn)
+        if pi != NONE_U32 {
+            let _ = generate_part(mut cd, dc, reg, st, scp, info, pi, .RotateNone, 0i32, oy + f * FLOOR_HEIGHT, 0i32, .Air, mut rng)
+        }
+        f += 1i32
+    }
+    if !sa.support_part.is_empty() {
+        generate_support_part(mut cd, reg, st, scp, find_part_idx(reg, sa.support_part), .RotateNone, oy - 1i32, mut rng)
+    } else if sa.terrain_fix == "repeatslice" {
+        fill_to_ground(mut cd, st, scp, dc.base_state, oy, ba.filler, mut rng)
+    }
+}
+
+priv fn block_matches(st: StateTable, m: TagMatcher, sid: u32) -> bool {
+    if matcher_is_any(m) { return true }
+    let is_air: bool = st_is_air(st, sid)
+    let base: str = st.id_to_base.lookup(sid) ?? ""
+    let i: u64 = 0u64
+    while i < m.excluding.len() {
+        let p: str = m.excluding[i].clone()
+        if (p == "minecraft:air" && is_air) || (!base.is_empty() && p == base) { return false }
+        i += 1u64
+    }
+    if m.if_any.is_empty() { return true }
+    i = 0u64
+    while i < m.if_any.len() {
+        let p: str = m.if_any[i].clone()
+        if (p == "minecraft:air" && is_air) || (!base.is_empty() && p == base) { return true }
+        if p == "#minecraft:base_stone_overworld" && (base == "minecraft:stone" || base == "minecraft:andesite" || base == "minecraft:diorite" || base == "minecraft:granite" || base == "minecraft:deepslate" || base == "minecraft:tuff") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn generate_stuff(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo) {
+    if info.citystyle_idx == NONE_U32 || reg.stuff.is_empty() { return }
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    if cs.stuff_tags.is_empty() { return }
+    let rng: JavaRng = jrng_new(chunk_seed(0u64, info.cx, info.cz, 2570174657u64, 101754695981u64))
+    let bm: BiomeKind = dc_biome(dc, info.cx, info.cz)
+    let si: u64 = 0u64
+    while si < reg.stuff.len() {
+        let .Some(sf) = reg.stuff.get_view(si) else { break }
+        let tag_ok: bool = false
+        let ti: u64 = 0u64
+        while ti < sf.tags.len() {
+            let cj: u64 = 0u64
+            while cj < cs.stuff_tags.len() {
+                if sf.tags[ti] == cs.stuff_tags[cj] { tag_ok = true }
+                cj += 1u64
+            }
+            ti += 1u64
+        }
+        if tag_ok && !sf.column.is_empty() && biome_matches(sf.biomes, bm) {
+            let ib_ok: bool = if sf.in_building is .Some(w) { w == info.has_building } else { true }
+            if ib_ok {
+                let all_def: bool = true
+                let k: u64 = 0u64
+                while k < sf.column.len() {
+                    if !cp_is_defined(cp, sf.column.byte(k)) { all_def = false }
+                    k += 1u64
+                }
+                if all_def {
+                    let minh: i32 = sf.min_height ?? (if info.has_building { bi_bottom_y(info) } else { info.ground_level })
+                    let maxh: i32 = sf.max_height ?? (if info.has_building { bi_city_ground(info) + info.floors * FLOOR_HEIGHT + 6i32 } else { minh + 20i32 })
+                    let span: i32 = max_i32(1i32, maxh - minh)
+                    let cnt: i32 = sf.min_count + jrng_next_int(mut rng, max_i32(1i32, sf.max_count - sf.min_count))
+                    let clen: i32 = sf.column.len().to_i32()
+                    let j: i32 = 0i32
+                    while j < cnt {
+                        let a: i32 = 0i32
+                        while a < sf.attempts {
+                            let x: i32 = jrng_next_int(mut rng, 16i32)
+                            let y: i32 = minh + jrng_next_int(mut rng, span)
+                            let z: i32 = jrng_next_int(mut rng, 16i32)
+                            if block_matches(st, sf.blocks, cd_get(cd, x, y - 1i32, z, st.air))
+                                && block_matches(st, sf.upper_blocks, cd_get(cd, x, y + clen, z, st.air)) {
+                                let sky_ok: bool = if sf.see_sky is .Some(w) { cd_sees_sky(cd, st, x, y, z) == w } else { true }
+                                if sky_ok {
+                                    let free: bool = true
+                                    k = 0u64
+                                    while k < sf.column.len() {
+                                        if !st_is_air(st, cd_get(cd, x, y + k.to_i32(), z, st.air)) { free = false }
+                                        k += 1u64
+                                    }
+                                    if free {
+                                        k = 0u64
+                                        while k < sf.column.len() {
+                                            cd_set(mut cd, x, y + k.to_i32(), z, cp_get(cp, sf.column.byte(k), mut rng, st.air))
+                                            k += 1u64
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                            a += 1i32
+                        }
+                        j += 1i32
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+}
+
+// --- Ruins, Rubble, Explosions, Debris, Torches, Vines ---
+
+priv fn generate_ruins(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    if !info.has_building || info.ruin_height < 0.0f32 { return }
+    let p: view LostCityProfile = if info.outside { dc.outside_profile } else { dc.profile }
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    perlin_region_16(dc.ruin_noise, mut cd.buf_ruin, (info.cx * 16i32).to_f64(), (info.cz * 16i32).to_f64(), 0.0625f64, 0.0625f64, 1.0f64)
+    if p.rubblelayer {
+        perlin_region_16(dc.leaves_noise, mut cd.buf_leaves, (info.cx * 64i32).to_f64(), (info.cz * 64i32).to_f64(), 1.0f64 / 64.0f64, 1.0f64 / 64.0f64, 4.0f64)
+    }
+    let fdy: i32 = first_dry_y(info, p)
+    let base_h: i32 = (bi_city_ground(info).to_f32() + 1.0f32 + info.ruin_height * (info.floors * FLOOR_HEIGHT).to_f32()).to_i32()
+    let max_h: i32 = min_i32(cd_max_y_excl(cd) - 1i32, bi_max_height(info) + 10i32)
+    let rub_ch: u8 = if info.building_idx != NONE_U32 { reg.buildings[info.building_idx.to_u64()].rubble } else { 0u8 }
+    let has_rub: bool = rub_ch != 0u8 && cp_is_defined(cp, rub_ch)
+    let x: i32 = 0i32
+    while x < 16i32 {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let k: u64 = (z * 16i32 + x).to_u64()
+            let y: i32 = max_i32(bi_city_ground(info) + 1i32, base_h + cd.buf_ruin[k].to_i32())
+            let vl: i32 = if p.rubblelayer && p.rubble_leave_scale >= 0.01f32 && !p.avoid_foliage {
+                max_i32(0i32, (cd.buf_leaves[k] / p.rubble_leave_scale.to_f64()).to_i32())
+            } else { 0i32 }
+            let do_rub: bool = has_rub
+            while y < max_h {
+                let cur_b: u32 = cd_get(cd, x, y, z, st.air)
+                let dn: u32 = cd_get(cd, x, y - 1i32, z, st.air)
+                let dn_solid: bool = !st_is_empty(st, dn) && (st_flags(st, dn) & SF_IRON_BARS) == 0u16
+                if do_rub && dn_solid && jrng_next_f32(mut rng) < 0.2f32 {
+                    do_rub = false
+                    cd_set(mut cd, x, y, z, cp_get(cp, rub_ch, mut rng, st.cobblestone))
+                } else if (cp_damaged(cp, cur_b) != NONE_U32 || (st_flags(st, dn) & SF_IRON_BARS) != 0u16) && !st_is_empty(st, dn) && jrng_next_f32(mut rng) < 0.2f32 {
+                    cd_set(mut cd, x, y, z, st.iron_bars)
+                } else if vl > 0i32 && dn_solid {
+                    cd_set(mut cd, x, y, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng))
+                    vl -= 1i32
+                } else {
+                    cd_set(mut cd, x, y, z, if y < fdy { dc.liquid_state } else { st.air })
+                }
+                y += 1i32
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+priv fn generate_rubble(mut cd: ChunkDriver, dc: DimContext, reg: AssetRegistry, st: StateTable, cp: CompiledPalette, info: BuildingInfo, mut rng: JavaRng) {
+    let p: view LostCityProfile = if info.outside { dc.outside_profile } else { dc.profile }
+    if !p.rubblelayer { return }
+    let .Some(cs) = reg.citystyles.get_view(info.citystyle_idx.to_u64()) else { return }
+    perlin_region_16(dc.rubble_noise, mut cd.buf_rubble, (info.cx * 16i32).to_f64(), (info.cz * 16i32).to_f64(), 1.0f64 / 16.0f64, 1.0f64 / 16.0f64, 1.0f64)
+    perlin_region_16(dc.leaves_noise, mut cd.buf_leaves, (info.cx * 64i32).to_f64(), (info.cz * 64i32).to_f64(), 1.0f64 / 64.0f64, 1.0f64 / 64.0f64, 4.0f64)
+    let cg: i32 = bi_city_ground(info) + 1i32
+    let x: i32 = 0i32
+    while x < 16i32 {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let k: u64 = (z * 16i32 + x).to_u64()
+            let vr: f64 = if p.rubble_dirt_scale < 0.01f32 { 0.0f64 } else { cd.buf_rubble[k] / p.rubble_dirt_scale.to_f64() }
+            let vl: f64 = if p.rubble_leave_scale < 0.01f32 || p.avoid_foliage { 0.0f64 } else { cd.buf_leaves[k] / p.rubble_leave_scale.to_f64() }
+            if vr > 0.5f64 || vl > 0.5f64 {
+                let y: i32 = cg
+                let dn: u32 = cd_get(cd, x, y - 1i32, z, st.air)
+                if !st_is_empty(st, dn) {
+                    let i: i32 = 0i32
+                    while i.to_f64() < vr && i < 4i32 {
+                        if st_is_empty(st, cd_get(cd, x, y, z, st.air)) {
+                            cd_set(mut cd, x, y, z, pick_random_dirt(st, cp, cs.rubble_dirt_char, mut rng))
+                        }
+                        y += 1i32
+                        i += 1i32
+                    }
+                    let lb: u32 = cd_get(cd, x, y - 1i32, z, st.air)
+                    if lb == st.rubble_dirt[0u64] || lb == st.rubble_dirt[1u64] || lb == st.rubble_dirt[2u64] {
+                        i = 0i32
+                        while i.to_f64() < vl && i < 3i32 {
+                            if st_is_empty(st, cd_get(cd, x, y, z, st.air)) {
+                                cd_set(mut cd, x, y, z, pick_random_leaf(st, cp, cs.leaves_char, mut rng))
+                            }
+                            y += 1i32
+                            i += 1i32
+                        }
+                    }
+                }
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+priv fn break_blocks_for_damage(mut cd: ChunkDriver, dc: DimContext, st: StateTable, cp: CompiledPalette, info: BuildingInfo, da: DamageArea, mut rng: JavaRng) {
+    if da.explosions.is_empty() { return }
+    let bx: i32 = info.cx * 16i32
+    let bz: i32 = info.cz * 16i32
+    let df: f32 = 1.0f32
+    let col_dmg: [f32; 256] = [0.0f32; 256]
+    let has_col: bool = false
+    let max_sy: i32 = (cd_max_y_excl(cd) + 15i32) / 16i32
+    let sy: i32 = 0i32
+    while sy < max_sy {
+        let sec_hit: bool = da_has_section(da, sy)
+        if sec_hit || has_col {
+            let ly: i32 = 0i32
+            while ly < 16i32 {
+                let wy: i32 = sy * 16i32 + ly
+                if wy < cd_max_y_excl(cd) {
+                    if sec_hit {
+                        let x: i32 = 0i32
+                        while x < 16i32 {
+                            let z: i32 = 0i32
+                            while z < 16i32 {
+                                let d: u32 = cd_get(cd, x, wy, z, st.air)
+                                if !st_is_air(st, d) || wy <= info.water_level {
+                                    let dmg: f32 = da_damage_at(da, bx + x, wy, bz + z) * df
+                                    if dmg >= 0.001f32 {
+                                        col_dmg[(z * 16i32 + x).to_u64()] += dmg
+                                        has_col = true
+                                    }
+                                }
+                                z += 1i32
+                            }
+                            x += 1i32
+                        }
+                    }
+                    if has_col {
+                        let cnt_d: i32 = 0i32
+                        let cnt_a: i32 = 0i32
+                        has_col = false
+                        let x: i32 = 0i32
+                        while x < 16i32 {
+                            let z: i32 = 0i32
+                            while z < 16i32 {
+                                let k: u64 = (z * 16i32 + x).to_u64()
+                                let d: u32 = cd_get(cd, x, wy, z, st.air)
+                                if !st_is_air(st, d) || wy <= info.water_level {
+                                    let dmg: f32 = col_dmg[k]
+                                    if dmg >= 0.001f32 {
+                                        let nd: u32 = da_damage_block(st, cp, d, wy, info.water_level, dc.liquid_state, dmg, mut rng)
+                                        if nd != d {
+                                            cd_set(mut cd, x, wy, z, nd)
+                                            cnt_d += 1i32
+                                        }
+                                    }
+                                } else {
+                                    cnt_a += 1i32
+                                }
+                                col_dmg[k] /= 1.4f32
+                                if col_dmg[k] < 0.001f32 { col_dmg[k] = 0.0f32 } else { has_col = true }
+                                z += 1i32
+                            }
+                            x += 1i32
+                        }
+                        let tot: i32 = cnt_d + cnt_a
+                        if tot > 250i32 { df = 200.0f32 }
+                        else if tot > 220i32 { df *= 1.4f32 }
+                        else if tot > 180i32 { df *= 1.2f32 }
+                    }
+                }
+                ly += 1i32
+            }
+        }
+        sy += 1i32
+    }
+}
+
+priv fn fix_torches(mut cd: ChunkDriver, st: StateTable) {
+    let i: u64 = 0u64
+    while i < cd.torches.len() {
+        let lp: LocalPos = cd.torches[i]
+        if !st_is_air(st, cd_get(cd, lp.lx, lp.y - 1i32, lp.lz, st.air)) {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.torch)
+        } else if lp.lx > 0i32 && !st_is_air(st, cd_get(cd, lp.lx - 1i32, lp.y, lp.lz, st.air)) {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.wall_torch[1u64])
+        } else if lp.lx < 15i32 && !st_is_air(st, cd_get(cd, lp.lx + 1i32, lp.y, lp.lz, st.air)) {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.wall_torch[3u64])
+        } else if lp.lz > 0i32 && !st_is_air(st, cd_get(cd, lp.lx, lp.y, lp.lz - 1i32, st.air)) {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.wall_torch[2u64])
+        } else if lp.lz < 15i32 && !st_is_air(st, cd_get(cd, lp.lx, lp.y, lp.lz + 1i32, st.air)) {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.wall_torch[0u64])
+        } else {
+            cd_set(mut cd, lp.lx, lp.y, lp.lz, st.air)
+        }
+        i += 1u64
+    }
+    cd.torches.clear()
+}
+
+/// Order-independent vine strips placed on this chunk's outer air ring facing an adjacent taller building.
+priv fn generate_edge_vines(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, info: BuildingInfo) {
+    let vc: f32 = if info.outside { dc.outside_profile.vine_chance } else { dc.profile.vine_chance }
+    if vc < 0.000001f32 || dc.profile.avoid_foliage { return }
+    let vr: JavaRng = jrng_new(chunk_seed(dc.seed, info.cx, info.cz, 6364136223846793005u64, 1442695040888963407u64))
+    let dirs: [Dir4; 4] = [.XMin, .XMax, .ZMin, .ZMax]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let d: Dir4 = dirs[di]
+        let (dx, dz) = dir4_step(d)
+        let adj: BuildingInfo = get_building_info(mut dc, reg, info.cx + dx, info.cz + dz)
+        let adj_da: DamageArea = if adj.has_building && adj.ruin_height < 0.0f32 { compute_damage_area(mut dc, reg, adj.cx, adj.cz, adj.outside) } else { DamageArea { cx: adj.cx, cz: adj.cz, explosions: Vec.new<Explosion>() } }
+        if adj.has_building && adj.ruin_height < 0.0f32 && adj_da.explosions.is_empty() {
+            let bot: i32 = max_i32(bi_city_ground(info) + 3i32, if info.has_building { bi_max_height(info) } else { bi_city_ground(info) + 3i32 })
+            let top: i32 = min_i32(cd_max_y_excl(cd) - 1i32, bi_city_ground(adj) + adj.floors * FLOOR_HEIGHT)
+            // Vine faces toward `adj` (`XMin` -> west=3, `XMax` -> east=1, `ZMin` -> north=0, `ZMax` -> south=2).
+            let vsid: u32 = match d {
+                .ZMin => st.vine[0u64],
+                .XMax => st.vine[1u64],
+                .ZMax => st.vine[2u64],
+                .XMin => st.vine[3u64],
+            }
+            let i: i32 = 1i32
+            while i < 15i32 {
+                let lx: i32 = if d == .XMin { 0i32 } else if d == .XMax { 15i32 } else { i }
+                let lz: i32 = if d == .ZMin { 0i32 } else if d == .ZMax { 15i32 } else { i }
+                // Anchor on floor-slab bands (guaranteed solid building wall across the seam).
+                let y: i32 = bot
+                while y < top {
+                    if jrng_next_f32(mut vr) < vc {
+                        let fl_i: i32 = (y - bi_city_ground(adj)) / FLOOR_HEIGHT
+                        let anchor: i32 = bi_city_ground(adj) + fl_i * FLOOR_HEIGHT
+                        let ax: i32 = if d == .XMin { 15i32 } else if d == .XMax { 0i32 } else { i }
+                        let az: i32 = if d == .ZMin { 15i32 } else if d == .ZMax { 0i32 } else { i }
+                        let afp: u32 = bi_floor_part(adj, fl_i)
+                        let has_wall: bool = afp != NONE_U32 && part_char(reg.parts[afp.to_u64()], ax, 0i32, az) != ' ' && part_char(reg.parts[afp.to_u64()], ax, 0i32, az) != '~'
+                        if has_wall && anchor >= bot && anchor < top && st_is_air(st, cd_get(cd, lx, anchor, lz, st.air)) {
+                            let len: i32 = 3i32 + jrng_next_int(mut vr, 10i32)
+                            let yy: i32 = anchor
+                            let k: i32 = 0i32
+                            while k < len && yy >= bot && st_is_air(st, cd_get(cd, lx, yy, lz, st.air)) {
+                                cd_set(mut cd, lx, yy, lz, vsid)
+                                yy -= 1i32
+                                k += 1i32
+                            }
+                        }
+                    }
+                    y += 1i32
+                }
+                i += 1i32
+            }
+        }
+        di += 1u64
+    }
+}
+
+/// Runs the complete deterministic Lost Cities generator on `cd` (already loaded with base terrain)
+/// for chunk `(cx, cz)`. Returns the chunk's `BuildingInfo`.
+pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cx: i32, cz: i32) -> BuildingInfo {
+    let info: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+    if !reg.ready || !st.ready || info.citystyle_idx == NONE_U32 { return info }
+    let cp: CompiledPalette = compile_info_palette(reg, st, info)
+    let rng: JavaRng = jrng_new(chunk_seed(dc.seed, cx, cz, 341873128712u64, 132897987541u64))
+
+    let do_city: bool = info.is_city || (info.outside && info.has_building)
+    if do_city && dc.profile.city_avoid_void && profile_is_floating(dc.profile) {
+        if cd_surface_y(cd, st, 8i32, 8i32) <= cd.min_y + 1i32 { do_city = false }
+    }
+
+    if do_city {
+        let is_flat_land: bool = profile_is_default(dc.profile) || profile_is_void_spheres(dc.profile)
+        if is_flat_land {
+            let bl: i32 = dc.profile.bedrock_layer
+            if bl > 0i32 {
+                let x: i32 = 0i32
+                while x < 16i32 {
+                    let z: i32 = 0i32
+                    while z < 16i32 {
+                        cd_set_range(mut cd, x, cd.min_y, z, cd.min_y + bl, st.bedrock)
+                        z += 1i32
+                    }
+                    x += 1i32
+                }
+            }
+            let cg: i32 = bi_city_ground(info)
+            let fdy: i32 = first_dry_y(info, dc.profile)
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+                    if !move_down(mut cd, st, dc.liquid_state, x, z, cg + 1i32, fdy) {
+                        move_up(mut cd, st, dc.base_state, x, z, cg)
+                    }
+                    if info.water_level > info.ground_level && !dc.profile.avoid_water {
+                        let wy: i32 = cg + 1i32
+                        while wy <= info.water_level {
+                            if st_is_air(st, cd_get(cd, x, wy, z, st.air)) {
+                                cd_set(mut cd, x, wy, z, dc.liquid_state)
+                            }
+                            wy += 1i32
+                        }
+                    }
+                    z += 1i32
+                }
+                x += 1i32
+            }
+        }
+        if info.has_building {
+            generate_building(mut cd, mut dc, reg, st, cp, info, mut rng)
+        } else {
+            generate_street(mut cd, mut dc, reg, st, cp, info, mut rng)
+        }
+        generate_ruins(mut cd, dc, reg, st, cp, info, mut rng)
+        if !info.has_building && info.highway.x_level < 0i32 && info.highway.z_level < 0i32
+            && !rail_is_surface(info.rail.kind) && get_street_slope_dir(mut dc, reg, info) is .None {
+            if get_actual_stair_dir(mut dc, reg, info) is .Some(sd) {
+                let _ = generate_part(mut cd, dc, reg, st, cp, info, info.stair_idx, dir4_rotation(sd), 0i32, bi_city_ground(info) + 1i32, 0i32, .Air, mut rng)
+            }
+        }
+        if highway_any(info.highway) {
+            generate_highways(mut cd, dc, reg, st, cp, info, mut rng)
+        }
+        if !info.has_building || info.ruin_height >= 0.0f32 {
+            generate_rubble(mut cd, dc, reg, st, cp, info, mut rng)
+        }
+        generate_stuff(mut cd, dc, reg, st, cp, info)
+    } else {
+        if !info.direct_avoid && (profile_is_default(dc.profile) || profile_is_void_spheres(dc.profile)) {
+            correct_terrain_shape(mut cd, mut dc, reg, st, info)
+        }
+        // In raised-sea-level profiles (atlantis), flood open air below water_level cleanly.
+        if info.water_level > dc.default_sea_level && !dc.profile.avoid_water && profile_is_default(dc.profile) {
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+                    let sy: i32 = cd_surface_y(cd, st, x, z)
+                    if sy < info.water_level {
+                        cd_set_range(mut cd, x, sy + 1i32, z, info.water_level + 1i32, dc.liquid_state)
+                    }
+                    z += 1i32
+                }
+                x += 1i32
+            }
+        }
+        generate_bridges(mut cd, mut dc, reg, st, cp, info, mut rng)
+        generate_highways(mut cd, dc, reg, st, cp, info, mut rng)
+        generate_scattered(mut cd, mut dc, reg, st, cp, info, mut rng)
+    }
+
+    if info.rail.kind != .None {
+        generate_railways(mut cd, mut dc, reg, st, cp, info, mut rng)
+    }
+    generate_rail_dungeon(mut cd, mut dc, reg, st, cp, info, mut rng)
+    fix_torches(mut cd, st)
+
+    let drng: JavaRng = jrng_new(chunk_seed(0u64, cx, cz, 257017164707u64, 101754694003u64))
+    let da: DamageArea = compute_damage_area(mut dc, reg, cx, cz, info.outside)
+    if !da.explosions.is_empty() {
+        break_blocks_for_damage(mut cd, dc, st, cp, info, da, mut drng)
+    }
+    // City spheres & monorails (runs after terrain/buildings; will move to TOP_LAYER_MODIFICATION once GAP-LC-01 lands).
+    if dc_uses_spheres(dc) {
+        generate_spheres(mut cd, mut dc, reg, st, cp, info, mut rng)
+    }
+    generate_edge_vines(mut cd, mut dc, reg, st, info)
+    cd_correct_connections(mut cd, st)
+
+    // Remove loot/spawner/sapling todos whose block was destroyed by ruins or explosions.
+    let kept_l: Vec<LootTodo> = Vec.new<LootTodo>()
+    let i: u64 = 0u64
+    while i < cd.loots.len() {
+        let .Some(lt) = cd.loots.get_view(i) else { break }
+        if !st_is_empty(st, cd_get(cd, lt.lx, lt.y, lt.lz, st.air)) {
+            kept_l.push(LootTodo { lx: lt.lx, y: lt.y, lz: lt.lz, condition: lt.condition.clone(), part_name: lt.part_name.clone(), building_name: lt.building_name.clone() })
+        }
+        i += 1u64
+    }
+    cd.loots = move kept_l
+
+    dc.stats.chunks += 1u64
+    if do_city { dc.stats.city_chunks += 1u64 }
+    if do_city && info.has_building { dc.stats.building_chunks += 1u64 }
+    info
+}

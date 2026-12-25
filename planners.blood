@@ -1,0 +1,1966 @@
+namespace lostcities
+
+// Order-independent world-level planners:
+// DimContext (with bounded caches + deterministic height/biome/structure oracles),
+// HierarchicalStreetPlanner (HGRIDV1), CitySphere + Monorails, City,
+// LegacyHighway + IntercityHighwayPlanner (INTERV1), Railway, and DamageArea.
+
+/// Deterministic biome summary for a chunk (populated from oracle or defaults until GAP-LC-02).
+@derive(Copy, Eq)
+pub struct BiomeKind {
+    /// `0=plains/temperate, 1=desert, 2=badlands, 3=ocean, 4=deep_ocean, 5=river, 6=beach, 7=void`.
+    pub code: u8
+}
+
+/// Returns the canonical biome ID string for `BiomeKind`.
+pub fn biome_kind_id(b: BiomeKind) -> str {
+    match b.code {
+        1u8 => "minecraft:desert",
+        2u8 => "minecraft:badlands",
+        3u8 => "minecraft:ocean",
+        4u8 => "minecraft:deep_ocean",
+        5u8 => "minecraft:river",
+        6u8 => "minecraft:beach",
+        7u8 => "minecraft:the_void",
+        _ => "minecraft:plains",
+    }
+}
+
+/// Returns `true` when `b` is ocean, deep ocean, or river.
+@budget(max_heap_allocs: 0)
+pub fn biome_is_water(b: BiomeKind) -> bool {
+    b.code == 3u8 || b.code == 4u8 || b.code == 5u8
+}
+
+/// Tests a `TagMatcher` against `BiomeKind`.
+pub fn biome_matches(m: TagMatcher, b: BiomeKind) -> bool {
+    if matcher_is_any(m) { return true }
+    matcher_test_biome(m, biome_kind_id(b), b.code == 3u8, b.code == 4u8, b.code == 5u8, b.code == 6u8)
+}
+
+/// Generation timing and counter statistics for `/lostcities stats`.
+@derive(Copy, Eq)
+pub struct GenStats {
+    /// Total chunks generated in this dimension context.
+    pub chunks: u64
+    /// Total city chunks generated.
+    pub city_chunks: u64
+    /// Total building chunks generated.
+    pub building_chunks: u64
+    /// Total changed blocks emitted to the host.
+    pub blocks_written: u64
+    /// Total loot chests queued.
+    pub loot_chests: u64
+    /// Total spawners encountered.
+    pub spawners_placed: u64
+    /// Total elapsed generation time in microseconds (when measured).
+    pub total_us: u64
+    /// Peak single-chunk generation time in microseconds.
+    pub max_us: u64
+}
+
+/// Returns zeroed `GenStats`.
+@budget(max_heap_allocs: 0)
+pub fn gen_stats_zero() -> GenStats {
+    GenStats { chunks: 0u64, city_chunks: 0u64, building_chunks: 0u64, blocks_written: 0u64, loot_chests: 0u64, spawners_placed: 0u64, total_us: 0u64, max_us: 0u64 }
+}
+
+/// City sphere descriptor (16- or 32-chunk grid, or predefined).
+@derive(Copy, Eq)
+pub struct CitySphere {
+    /// Whether this sphere actually exists.
+    pub enabled: bool
+    /// Center chunk X.
+    pub center_cx: i32
+    /// Center chunk Z.
+    pub center_cz: i32
+    /// Center world block X.
+    pub pos_x: i32
+    /// Center world block Y.
+    pub pos_y: i32
+    /// Center world block Z.
+    pub pos_z: i32
+    /// Sphere radius in blocks.
+    pub radius: f32
+    /// Monorail candidate flags (bit 0=N, 1=S, 2=W, 3=E).
+    pub mono_mask: u8
+}
+
+/// Empty (disabled) `CitySphere`.
+@budget(max_heap_allocs: 0)
+pub fn sphere_empty() -> CitySphere {
+    CitySphere { enabled: false, center_cx: 0i32, center_cz: 0i32, pos_x: 0i32, pos_y: 0i32, pos_z: 0i32, radius: 0.0f32, mono_mask: 0u8 }
+}
+
+/// Highway connection bitmask (for bend / T-junction / crossing selection).
+pub const HW_CONN_N: u8 = 1u8
+/// Highway connects east (`+X`).
+pub const HW_CONN_E: u8 = 2u8
+/// Highway connects south (`+Z`).
+pub const HW_CONN_S: u8 = 4u8
+/// Highway connects west (`-X`).
+pub const HW_CONN_W: u8 = 8u8
+
+/// Per-chunk highway occupancy result.
+@derive(Copy, Eq)
+pub struct HighwayInfo {
+    /// East-west highway city level (`-1` if none).
+    pub x_level: i32
+    /// North-south highway city level (`-1` if none).
+    pub z_level: i32
+    /// Same-level junction arm bitmask (`HW_CONN_*`; `0` means full 4-way when `x_level == z_level`).
+    pub conn_mask: u8
+}
+
+/// No highway in chunk.
+@budget(max_heap_allocs: 0)
+pub fn highway_none() -> HighwayInfo {
+    HighwayInfo { x_level: -1i32, z_level: -1i32, conn_mask: 0u8 }
+}
+
+/// Returns `true` when either an X or Z highway passes through this chunk.
+@budget(max_heap_allocs: 0)
+pub fn highway_any(h: HighwayInfo) -> bool { h.x_level >= 0i32 || h.z_level >= 0i32 }
+
+/// One intercity highway hub inside a planning cell.
+@derive(Copy, Eq)
+pub struct HighwayHub {
+    /// Whether this planning cell has a qualifying hub.
+    pub valid: bool
+    /// Planning cell X.
+    pub cell_x: i32
+    /// Planning cell Z.
+    pub cell_z: i32
+    /// Hub chunk X.
+    pub cx: i32
+    /// Hub chunk Z.
+    pub cz: i32
+    /// Approximate city potential score (`0..=10000`).
+    pub score: i32
+}
+
+/// One axis-aligned L-route (1 or 2 segments) between two mutual hubs.
+@derive(Copy, Eq)
+pub struct HighwayRoute {
+    /// Start chunk X.
+    pub ax: i32
+    /// Start chunk Z.
+    pub az: i32
+    /// Bend chunk X.
+    pub bx: i32
+    /// Bend chunk Z.
+    pub bz: i32
+    /// End chunk X.
+    pub ex: i32
+    /// End chunk Z.
+    pub ez: i32
+    /// Highway city level.
+    pub level: i32
+}
+
+/// Per-chunk railway descriptor.
+@derive(Copy, Eq)
+pub struct RailChunkInfo {
+    /// Railway chunk type.
+    pub kind: RailChunkType
+    /// Propagation direction.
+    pub dir: RailDir
+    /// Level in 6-block floor units relative to `groundlevel`.
+    pub level: i32
+    /// Track count (`1`, `2`, or `3`).
+    pub rails: i32
+    /// For surface stations: `true` selects `station_open_roof`, `false` selects `station_open`.
+    pub open_roof: bool
+}
+
+/// Empty railway descriptor.
+@budget(max_heap_allocs: 0)
+pub fn rail_none() -> RailChunkInfo {
+    RailChunkInfo { kind: .None, dir: .Bi, level: 0i32, rails: 0i32, open_roof: false }
+}
+
+/// One cached `MultiChunk` cell (`area_size x area_size` chunks).
+@derive(Copy, Eq)
+pub struct MultiCellEntry {
+    /// Index into `AssetRegistry.multibuildings` (`NONE_U32` if empty).
+    pub multi_idx: u32
+    /// Offset X inside the multibuilding.
+    pub ox: u8
+    /// Offset Z inside the multibuilding.
+    pub oz: u8
+}
+
+/// Cached `MultiChunk` grid.
+pub struct MultiChunkGrid {
+    /// Grid side length in chunks.
+    pub area_size: i32
+    /// Flat entries indexed by `lx * area_size + lz`.
+    pub cells: Vec<MultiCellEntry>
+}
+
+/// Cached `ChunkChars` (upstream `LostChunkCharacteristics`).
+@derive(Copy, Eq)
+pub struct ChunkChars {
+    /// True when this chunk belongs to a city.
+    pub is_city: bool
+    /// True when this chunk is outside a sphere (uses `outside_profile`).
+    pub outside: bool
+    /// True when this chunk can hold a building (before sphere-center override).
+    pub could_have_building: bool
+    /// True when directly flagged by structure avoidance.
+    pub direct_avoid: bool
+    /// True when placed by a `PredefinedStreet`.
+    pub predef_street: bool
+    /// True when placed by a `PredefinedBuilding` with `prevent_ruins`.
+    pub prevent_ruins: bool
+    /// City elevation level (`0..=8`).
+    pub city_level: i32
+    /// Multi-building footprint position.
+    pub multi_pos: MultiPos
+    /// Multi-building asset index (`NONE_U32` if single).
+    pub multi_idx: u32
+    /// Building asset index (`NONE_U32` if none).
+    pub building_idx: u32
+    /// CityStyle asset index.
+    pub citystyle_idx: u32
+    /// Raw planned road type (before clipping).
+    pub raw_road: PlannedRoadType
+    /// Effective planned road type (after multibuilding/city clipping).
+    pub planned_road: PlannedRoadType
+}
+
+/// Cached per-chunk `BuildingInfo` (compact, index-based, deterministic).
+pub struct BuildingInfo {
+    /// Chunk X.
+    pub cx: i32
+    /// Chunk Z.
+    pub cz: i32
+    /// True when chunk is in a city.
+    pub is_city: bool
+    /// True when chunk is outside a sphere (uses `outside_profile`).
+    pub outside: bool
+    /// True when chunk holds a building.
+    pub has_building: bool
+    /// True when directly blocked by structure avoidance.
+    pub direct_avoid: bool
+    /// True when forced street from a predefined city.
+    pub predef_street: bool
+    /// True when an open lot in `HIERARCHICAL_GRID_V1` (not a road, not a building).
+    pub hier_open: bool
+    /// City elevation level (`0..=8`).
+    pub city_level: i32
+    /// Base ground level from active profile.
+    pub ground_level: i32
+    /// Effective water/sea level.
+    pub water_level: i32
+    /// Effective planned road class.
+    pub planned_road: PlannedRoadType
+    /// Multi-building position.
+    pub multi_pos: MultiPos
+    /// Multi-building asset index (`NONE_U32` if single).
+    pub multi_idx: u32
+    /// Building asset index (`NONE_U32` if none).
+    pub building_idx: u32
+    /// CityStyle asset index.
+    pub citystyle_idx: u32
+    /// Highway occupancy.
+    pub highway: HighwayInfo
+    /// Railway occupancy.
+    pub rail: RailChunkInfo
+    /// Street surface type.
+    pub street_type: StreetType
+    /// Fountain part index (`NONE_U32` if none).
+    pub fountain_idx: u32
+    /// Park part index (`NONE_U32` if none).
+    pub park_idx: u32
+    /// Bridge part index (`NONE_U32` if none).
+    pub bridge_idx: u32
+    /// Wide primary-road bridge part index (`NONE_U32` if none).
+    pub large_bridge_idx: u32
+    /// Street stair part index (`NONE_U32` if none).
+    pub stair_idx: u32
+    /// Stair tie-break priority.
+    pub stair_priority: f32
+    /// Building front awning/porch part index (`NONE_U32` if none).
+    pub front_idx: u32
+    /// Adjacent railway dungeon part index (`NONE_U32` if none).
+    pub rail_dungeon_idx: u32
+    /// Number of floors above ground (`>= 0`).
+    pub floors: i32
+    /// Number of cellar floors below ground (`>= 0`).
+    pub cellars: i32
+    /// Door variant (`0..7`).
+    pub door_kind: u8
+    /// True when building has no loot and no spawners.
+    pub no_loot: bool
+    /// Ruin height fraction (`-1.0` when not ruined).
+    pub ruin_height: f32
+    /// Candidate X underground corridor flag.
+    pub x_corridor: bool
+    /// Candidate Z underground corridor flag.
+    pub z_corridor: bool
+    /// Candidate X legacy bridge flag.
+    pub x_bridge: bool
+    /// Candidate Z legacy bridge flag.
+    pub z_bridge: bool
+    /// Selected `AssetRegistry.palettes` indices (merged in order).
+    pub palette_ids: Vec<u32>
+    /// Primary floor part indices for `f in -cellars..=floors` (len = `cellars + floors + 1`).
+    pub floor_parts: Vec<u32>
+    /// Secondary overlay `parts2` indices (same len; `NONE_U32` if none).
+    pub floor_parts2: Vec<u32>
+    /// Doorway connection flags on `XMin` edge per floor (`0` or `1`).
+    pub conn_x: Vec<u8>
+    /// Doorway connection flags on `ZMin` edge per floor (`0` or `1`).
+    pub conn_z: Vec<u8>
+}
+
+/// Clones a `BuildingInfo`.
+pub fn bi_clone(b: BuildingInfo) -> BuildingInfo {
+    let pids: Vec<u32> = Vec.with_capacity<u32>(b.palette_ids.len())
+    let i: u64 = 0u64
+    while i < b.palette_ids.len() {
+        pids.push(b.palette_ids[i])
+        i += 1u64
+    }
+    let fp: Vec<u32> = Vec.with_capacity<u32>(b.floor_parts.len())
+    i = 0u64
+    while i < b.floor_parts.len() {
+        fp.push(b.floor_parts[i])
+        i += 1u64
+    }
+    let fp2: Vec<u32> = Vec.with_capacity<u32>(b.floor_parts2.len())
+    i = 0u64
+    while i < b.floor_parts2.len() {
+        fp2.push(b.floor_parts2[i])
+        i += 1u64
+    }
+    let cxv: Vec<u8> = Vec.with_capacity<u8>(b.conn_x.len())
+    i = 0u64
+    while i < b.conn_x.len() {
+        cxv.push(b.conn_x[i])
+        i += 1u64
+    }
+    let czv: Vec<u8> = Vec.with_capacity<u8>(b.conn_z.len())
+    i = 0u64
+    while i < b.conn_z.len() {
+        czv.push(b.conn_z[i])
+        i += 1u64
+    }
+    BuildingInfo {
+        cx: b.cx, cz: b.cz, is_city: b.is_city, outside: b.outside, has_building: b.has_building,
+        direct_avoid: b.direct_avoid, predef_street: b.predef_street, hier_open: b.hier_open,
+        city_level: b.city_level, ground_level: b.ground_level, water_level: b.water_level,
+        planned_road: b.planned_road, multi_pos: b.multi_pos, multi_idx: b.multi_idx,
+        building_idx: b.building_idx, citystyle_idx: b.citystyle_idx,
+        highway: b.highway, rail: b.rail, street_type: b.street_type,
+        fountain_idx: b.fountain_idx, park_idx: b.park_idx, bridge_idx: b.bridge_idx,
+        large_bridge_idx: b.large_bridge_idx, stair_idx: b.stair_idx, stair_priority: b.stair_priority,
+        front_idx: b.front_idx, rail_dungeon_idx: b.rail_dungeon_idx,
+        floors: b.floors, cellars: b.cellars, door_kind: b.door_kind,
+        no_loot: b.no_loot, ruin_height: b.ruin_height,
+        x_corridor: b.x_corridor, z_corridor: b.z_corridor, x_bridge: b.x_bridge, z_bridge: b.z_bridge,
+        palette_ids: move pids, floor_parts: move fp, floor_parts2: move fp2,
+        conn_x: move cxv, conn_z: move czv,
+    }
+}
+
+/// Returns the city ground Y for `b` (`ground_level + city_level * 6`).
+@budget(max_heap_allocs: 0)
+pub fn bi_city_ground(b: BuildingInfo) -> i32 { b.ground_level + b.city_level * FLOOR_HEIGHT }
+
+/// Returns the bottom Y of `b`'s lowest cellar.
+@budget(max_heap_allocs: 0)
+pub fn bi_bottom_y(b: BuildingInfo) -> i32 { bi_city_ground(b) - b.cellars * FLOOR_HEIGHT }
+
+/// Returns the top Y of `b` (including roof floor height).
+@budget(max_heap_allocs: 0)
+pub fn bi_max_height(b: BuildingInfo) -> i32 {
+    if b.has_building { bi_city_ground(b) + (b.floors + 1i32) * FLOOR_HEIGHT } else { bi_city_ground(b) + 1i32 }
+}
+
+/// Returns `max(highway.x_level, highway.z_level)`.
+@budget(max_heap_allocs: 0)
+pub fn bi_max_highway(b: BuildingInfo) -> i32 { max_i32(b.highway.x_level, b.highway.z_level) }
+
+/// Returns the cached `BuildingPart` index for local floor `f` (`-cellars..=floors`).
+@budget(max_heap_allocs: 0)
+pub fn bi_floor_part(b: BuildingInfo, f: i32) -> u32 {
+    let i: i32 = f + b.cellars
+    if i < 0i32 || i.to_u64() >= b.floor_parts.len() { return NONE_U32 }
+    b.floor_parts[i.to_u64()]
+}
+
+/// Returns `true` when `b` has a doorway connection on `XMin` at array index `idx` (`f + cellars`).
+@budget(max_heap_allocs: 0)
+pub fn bi_conn_x(b: BuildingInfo, idx: i32) -> bool {
+    idx >= 0i32 && idx.to_u64() < b.conn_x.len() && b.conn_x[idx.to_u64()] != 0u8
+}
+
+/// Returns `true` when `b` has a doorway connection on `ZMin` at array index `idx` (`f + cellars`).
+@budget(max_heap_allocs: 0)
+pub fn bi_conn_z(b: BuildingInfo, idx: i32) -> bool {
+    idx >= 0i32 && idx.to_u64() < b.conn_z.len() && b.conn_z[idx.to_u64()] != 0u8
+}
+
+/// One spherical explosion in `DamageArea`.
+@derive(Copy, Eq)
+pub struct Explosion {
+    /// Center world X.
+    pub x: i32
+    /// Center world Y.
+    pub y: i32
+    /// Center world Z.
+    pub z: i32
+    /// Radius in blocks.
+    pub radius: i32
+    /// Squared radius.
+    pub sq_radius: i32
+}
+
+/// Explosions intersecting a single chunk.
+pub struct DamageArea {
+    /// Chunk X.
+    pub cx: i32
+    /// Chunk Z.
+    pub cz: i32
+    /// Intersecting explosions.
+    pub explosions: Vec<Explosion>
+}
+
+/// Per-dimension generator context and bounded deterministic caches.
+pub struct DimContext {
+    /// Numeric Marrow dimension ID.
+    pub dim: i32
+    /// Canonical dimension ID string (for example `"minecraft:overworld"`).
+    pub dim_id: str
+    /// Stable 64-bit salt derived from `dim_id`.
+    pub dim_salt: u64
+    /// World seed.
+    pub seed: u64
+    /// Lowest buildable Y.
+    pub min_y: i32
+    /// Total buildable height.
+    pub height: i32
+    /// Vanilla dimension sea level (typically `63`).
+    pub default_sea_level: i32
+    /// Active primary profile.
+    pub profile: LostCityProfile
+    /// Outside profile (for `biosphere` / `space` / `biosphere_caves`; equals `profile` otherwise).
+    pub outside_profile: LostCityProfile
+    /// Whether `outside_profile` is distinct from `profile`.
+    pub has_outside: bool
+    /// Effective street generation mode for this world.
+    pub street_mode: StreetGenMode
+    /// Effective highway generation mode for this world.
+    pub highway_mode: HighwayGenMode
+    /// Resolved `WorldStyleAsset` index.
+    pub worldstyle_idx: u32
+    /// Base block state ID.
+    pub base_state: u32
+    /// Liquid block state ID.
+    pub liquid_state: u32
+    /// Noise generators.
+    pub rubble_noise: Perlin4
+    /// Leaves noise generator.
+    pub leaves_noise: Perlin4
+    /// Ruin noise generator.
+    pub ruin_noise: Perlin4
+    /// Floating-island bottom layer noise generator.
+    pub bottom_noise: Perlin4
+    /// Terrain transition simplex noise.
+    pub transition_noise: Simplex2d
+    /// City rarity Perlin noise (used when `city_chance < 0`).
+    pub rarity_noise: Perlin4
+    /// Legacy highway Perlin noise.
+    pub highway_noise: Perlin4
+    /// `HGRIDV1` primary X offset.
+    pub hgrid_off_x: i32
+    /// `HGRIDV1` primary Z offset.
+    pub hgrid_off_z: i32
+    /// Optional deterministic height oracle (for tests and future `GAP-LC-02` batch sampling).
+    pub height_oracle: Map<u64, i32>
+    /// Optional deterministic biome oracle (for tests and future `GAP-LC-02` batch sampling).
+    pub biome_oracle: Map<u64, BiomeKind>
+    /// Optional deterministic avoided-structure chunk set (for tests and future `GAP-LC-06`).
+    pub avoid_oracle: Set<u64>
+    /// Bounded cache: sphere center chunk -> `CitySphere`.
+    pub sphere_cache: Map<u64, CitySphere>
+    /// Bounded cache: chunk -> `city_factor`.
+    pub factor_cache: Map<u64, f32>
+    /// Bounded cache: chunk -> `HighwayInfo`.
+    pub hw_cache: Map<u64, HighwayInfo>
+    /// Bounded cache: planning cell -> `HighwayHub`.
+    pub hub_cache: Map<u64, HighwayHub>
+    /// Bounded cache: planning cell -> owned `HighwayRoute`s.
+    pub route_cache: Map<u64, Vec<HighwayRoute>>
+    /// Bounded cache: chunk -> `RailChunkInfo`.
+    pub rail_cache: Map<u64, RailChunkInfo>
+    /// Bounded cache: multi-area coord -> `MultiChunkGrid`.
+    pub multi_cache: Map<u64, MultiChunkGrid>
+    /// Bounded cache: chunk -> `ChunkChars`.
+    pub chars_cache: Map<u64, ChunkChars>
+    /// Bounded cache: chunk -> `BuildingInfo`.
+    pub bi_cache: Map<u64, BuildingInfo>
+    /// Cumulative generation statistics.
+    pub stats: GenStats
+}
+
+priv const HGRID_VER: u64 = 0x4847_5249_4456_3101u64
+priv const HGRID_PX: u64 = 0x5F6C_1D8A_29E3_4B71u64
+priv const HGRID_PZ: u64 = 0x731A_B965_4CE2_0F8Du64
+priv const HGRID_PXA: u64 = 0x2C64_F8A1_0D73_5BE9u64
+priv const HGRID_PZA: u64 = 0x58E3_07C4_B92A_6DF1u64
+priv const HGRID_DENS: u64 = 0x26F4_0B91_57AC_DE31u64
+priv const HGRID_SXC: u64 = 0x18D2_CA76_45BF_903Eu64
+priv const HGRID_SZC: u64 = 0x47A9_0EDB_1C63_52F8u64
+priv const HGRID_SXP: u64 = 0x60B5_4DF1_298C_AE37u64
+priv const HGRID_SZP: u64 = 0x39E7_1AC4_05D8_2BF6u64
+priv const HGRID_TC: u64 = 0x7B21_C0E4_9FA3_568Du64
+priv const HGRID_TS: u64 = 0x14D8_F72C_A963_BE50u64
+priv const HGRID_TO: u64 = 0x52AE_901B_D476_3CF8u64
+priv const HGRID_TL: u64 = 0x6C03_F1A9_84D2_7BE5u64
+
+priv const INTER_VER: u64 = 0x494E_5445_5256_3101u64
+priv const INTER_HUB_POS: u64 = 0x27F4_B891_6D3A_50CEu64
+priv const INTER_RANK: u64 = 0x34CE_791B_582D_A6F0u64
+priv const INTER_SHAPE: u64 = 0x19E8_C347_A65D_2BF0u64
+
+priv const CACHE_CAP_SMALL: u64 = 2048u64
+priv const CACHE_CAP_MED: u64 = 4096u64
+
+/// Creates a `DimContext` for `(dim, dim_id, seed, profile)`.
+@overflow(wrap)
+pub fn dim_ctx_new(
+    dim: i32,
+    dim_id: str,
+    seed: u64,
+    min_y: i32,
+    height: i32,
+    default_sea_level: i32,
+    move profile: LostCityProfile,
+    move outside_profile: LostCityProfile,
+    has_outside: bool,
+    street_mode: StreetGenMode,
+    highway_mode: HighwayGenMode,
+    reg: AssetRegistry,
+    st: StateTable,
+) -> DimContext {
+    let dim_salt: u64 = stable_str_hash(dim_id)
+    let nr: JavaRng = jrng_new(seed)
+    let rubble_noise: Perlin4 = perlin_new_shared(mut nr, 4u32)
+    let leaves_noise: Perlin4 = perlin_new_shared(mut nr, 4u32)
+    let ruin_noise: Perlin4 = perlin_new_shared(mut nr, 4u32)
+    let bottom_noise: Perlin4 = perlin_new_shared(mut nr, 4u32)
+    let tr_seed: u64 = seed ^ (i64_to_u64_bits(java_str_hash(dim_id).to_i64()) * 0x9E37_79B9_7F4A_7C15u64) ^ 0x6A09_E667_F3BC_C909u64
+    let tr_rng: JavaRng = jrng_new(tr_seed)
+    let transition_noise: Simplex2d = simplex_new(mut tr_rng)
+    let rarity_noise: Perlin4 = perlin14_new(seed, 4u32)
+    let highway_noise: Perlin4 = perlin14_new(seed, 4u32)
+    let spx: i32 = max_i32(2i32, profile.primary_road_spacing_x)
+    let spz: i32 = max_i32(2i32, profile.primary_road_spacing_z)
+    let ox: i32 = hash_mod(coord_hash(seed, dim_salt, HGRID_VER, HGRID_PX, 0i32, 0i32, 0i32), spx)
+    let oz: i32 = hash_mod(coord_hash(seed, dim_salt, HGRID_VER, HGRID_PZ, 0i32, 0i32, 0i32), spz)
+    let ws_idx: u32 = find_worldstyle_idx(reg, profile.world_style)
+    let bs_name: str = profile_base_block(profile)
+    let lq_name: str = profile_liquid_block(profile)
+    let bs: u32 = st_lookup(st, bs_name)
+    let lq: u32 = st_lookup(st, lq_name)
+    DimContext {
+        dim, dim_id: dim_id.clone(), dim_salt, seed, min_y, height: clamp_i32(height, 16i32, MAX_CHUNK_H),
+        default_sea_level,
+        profile: move profile, outside_profile: move outside_profile, has_outside,
+        street_mode, highway_mode, worldstyle_idx: ws_idx,
+        base_state: if bs == st.air { st.stone } else { bs },
+        liquid_state: if lq == st.air { st.water } else { lq },
+        rubble_noise: move rubble_noise, leaves_noise: move leaves_noise,
+        ruin_noise: move ruin_noise, bottom_noise: move bottom_noise,
+        transition_noise: move transition_noise,
+        rarity_noise: move rarity_noise, highway_noise: move highway_noise,
+        hgrid_off_x: ox, hgrid_off_z: oz,
+        height_oracle: Map.new<u64, i32>(),
+        biome_oracle: Map.new<u64, BiomeKind>(),
+        avoid_oracle: Set.new<u64>(),
+        sphere_cache: Map.new<u64, CitySphere>(),
+        factor_cache: Map.new<u64, f32>(),
+        hw_cache: Map.new<u64, HighwayInfo>(),
+        hub_cache: Map.new<u64, HighwayHub>(),
+        route_cache: Map.new<u64, Vec<HighwayRoute>>(),
+        rail_cache: Map.new<u64, RailChunkInfo>(),
+        multi_cache: Map.new<u64, MultiChunkGrid>(),
+        chars_cache: Map.new<u64, ChunkChars>(),
+        bi_cache: Map.new<u64, BuildingInfo>(),
+        stats: gen_stats_zero(),
+    }
+}
+
+/// Clears all transient planner caches (preserving oracles and stats).
+pub fn dim_ctx_clear_caches(mut dc: DimContext) {
+    dc.sphere_cache = Map.new<u64, CitySphere>()
+    dc.factor_cache = Map.new<u64, f32>()
+    dc.hw_cache = Map.new<u64, HighwayInfo>()
+    dc.hub_cache = Map.new<u64, HighwayHub>()
+    dc.route_cache = Map.new<u64, Vec<HighwayRoute>>()
+    dc.rail_cache = Map.new<u64, RailChunkInfo>()
+    dc.multi_cache = Map.new<u64, MultiChunkGrid>()
+    dc.chars_cache = Map.new<u64, ChunkChars>()
+    dc.bi_cache = Map.new<u64, BuildingInfo>()
+}
+
+/// Returns the deterministic planning height for chunk `(cx, cz)`.
+/// Uses `height_oracle` when populated (tests / `GAP-LC-02`), otherwise `profile.groundlevel`
+/// so unloaded-neighbor queries stay 100% generation-order-independent.
+@budget(max_heap_allocs: 0)
+pub fn dc_height(dc: DimContext, cx: i32, cz: i32) -> i32 {
+    if dc.height_oracle.lookup(pack_cc(cx, cz)) is .Some(h) { return h }
+    dc.profile.groundlevel
+}
+
+/// Returns the deterministic planning biome for chunk `(cx, cz)`.
+@budget(max_heap_allocs: 0)
+pub fn dc_biome(dc: DimContext, cx: i32, cz: i32) -> BiomeKind {
+    dc.biome_oracle.lookup(pack_cc(cx, cz)) ?? BiomeKind { code: 0u8 }
+}
+
+/// Returns `true` when the active profile uses city spheres (`Space`, `Spheres`, `CavernSpheres`).
+@budget(max_heap_allocs: 0)
+pub fn dc_uses_spheres(dc: DimContext) -> bool {
+    profile_is_space(dc.profile) || profile_is_spheres(dc.profile)
+}
+
+// --- HierarchicalStreetPlanner (HGRIDV1) ---
+
+@budget(max_heap_allocs: 0)
+priv fn hgrid_active_primary(dc: DimContext, cand: i32, x_axis: bool) -> bool {
+    let fe: i32 = max_i32(1i32, dc.profile.primary_road_force_every)
+    if floor_mod_i32(cand, fe) == 0i32 { return true }
+    let salt: u64 = if x_axis { HGRID_PXA } else { HGRID_PZA }
+    let a: i32 = if x_axis { cand } else { 0i32 }
+    let b: i32 = if x_axis { 0i32 } else { cand }
+    unit_f64(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, salt, a, b, 0i32)) < dc.profile.primary_road_optional_chance.to_f64()
+}
+
+/// Returns `true` when `cx` is a vertical (north-south) primary arterial road in `HGRIDV1`.
+@budget(max_heap_allocs: 0)
+pub fn hgrid_is_vert_primary(dc: DimContext, cx: i32) -> bool {
+    let sp: i64 = max_i32(2i32, dc.profile.primary_road_spacing_x).to_i64()
+    let rel: i64 = cx.to_i64() - dc.hgrid_off_x.to_i64()
+    if floor_mod_i64(rel, sp) != 0i64 { return false }
+    hgrid_active_primary(dc, floor_div_i64(rel, sp).to_i32(), true)
+}
+
+/// Returns `true` when `cz` is a horizontal (east-west) primary arterial road in `HGRIDV1`.
+@budget(max_heap_allocs: 0)
+pub fn hgrid_is_horiz_primary(dc: DimContext, cz: i32) -> bool {
+    let sp: i64 = max_i32(2i32, dc.profile.primary_road_spacing_z).to_i64()
+    let rel: i64 = cz.to_i64() - dc.hgrid_off_z.to_i64()
+    if floor_mod_i64(rel, sp) != 0i64 { return false }
+    hgrid_active_primary(dc, floor_div_i64(rel, sp).to_i32(), false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hgrid_select_count(mn: i32, mx: i32, density: f64, vh: u64) -> i32 {
+    if mn >= mx { return mn }
+    let vd: f64 = density * 0.75f64 + unit_f64(vh) * 0.25f64
+    let c: i32 = mn + fast_floor(vd * (mx - mn + 1i32).to_f64())
+    min_i32(mx, c)
+}
+
+priv fn hgrid_secondary_positions(dc: DimContext, bx: i32, bz: i32, start: i32, spacing: i32, desired: i32, salt: u64) -> Vec<i32> {
+    let sel: Vec<i32> = Vec.new<i32>()
+    if desired <= 0i32 { return sel }
+    let edge: i32 = max_i32(1i32, dc.profile.minimum_road_edge_distance)
+    let first: i32 = edge
+    let last: i32 = spacing - edge
+    if first > last { return sel }
+    let cands: Vec<i32> = Vec.with_capacity<i32>((last - first + 1i32).to_u64())
+    let hashes: Vec<u64> = Vec.with_capacity<u64>((last - first + 1i32).to_u64())
+    let loc: i32 = first
+    while loc <= last {
+        cands.push(loc)
+        hashes.push(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, salt, bx, bz, loc))
+        loc += 1i32
+    }
+    // Insertion sort by (hash, loc).
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let kc: i32 = cands[i]
+        let kh: u64 = hashes[i]
+        let j: u64 = i
+        while j > 0u64 && (hashes[j - 1u64] > kh || (hashes[j - 1u64] == kh && cands[j - 1u64] > kc)) {
+            cands[j] = cands[j - 1u64]
+            hashes[j] = hashes[j - 1u64]
+            j -= 1u64
+        }
+        cands[j] = kc
+        hashes[j] = kh
+        i += 1u64
+    }
+    let sep: i32 = max_i32(1i32, dc.profile.minimum_road_separation)
+    i = 0u64
+    while i < cands.len() && sel.len() < desired.to_u64() {
+        let lv: i32 = cands[i]
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < sel.len() {
+            if abs_i32(sel[j] - (start + lv)) < sep { ok = false }
+            j += 1u64
+        }
+        if ok { sel.push(start + lv) }
+        i += 1u64
+    }
+    // Sort ascending.
+    i = 1u64
+    while i < sel.len() {
+        let kv: i32 = sel[i]
+        let j: u64 = i
+        while j > 0u64 && sel[j - 1u64] > kv {
+            sel[j] = sel[j - 1u64]
+            j -= 1u64
+        }
+        sel[j] = kv
+        i += 1u64
+    }
+    sel
+}
+
+/// Evaluates the pure, order-independent `HGRIDV1` road class at chunk `(cx, cz)`.
+pub fn hgrid_road_type(dc: DimContext, cx: i32, cz: i32) -> PlannedRoadType {
+    if hgrid_is_vert_primary(dc, cx) || hgrid_is_horiz_primary(dc, cz) {
+        return .Primary
+    }
+    let spx: i32 = max_i32(2i32, dc.profile.primary_road_spacing_x)
+    let spz: i32 = max_i32(2i32, dc.profile.primary_road_spacing_z)
+    let fe: i32 = max_i32(1i32, dc.profile.primary_road_force_every)
+    let cand_x: i32 = floor_div_i64(cx.to_i64() - dc.hgrid_off_x.to_i64(), spx.to_i64()).to_i32()
+    let cand_z: i32 = floor_div_i64(cz.to_i64() - dc.hgrid_off_z.to_i64(), spz.to_i64()).to_i32()
+    let bx: i32 = cand_x
+    let d: i32 = 0i32
+    while d < fe {
+        if hgrid_active_primary(dc, cand_x - d, true) {
+        bx = cand_x - d
+        break
+    }
+        d += 1i32
+    }
+    let bz: i32 = cand_z
+    d = 0i32
+    while d < fe {
+        if hgrid_active_primary(dc, cand_z - d, false) {
+        bz = cand_z - d
+        break
+    }
+        d += 1i32
+    }
+    let nbx: i32 = bx + 1i32
+    d = 1i32
+    while d <= fe {
+        if hgrid_active_primary(dc, bx + d, true) {
+        nbx = bx + d
+        break
+    }
+        d += 1i32
+    }
+    let nbz: i32 = bz + 1i32
+    d = 1i32
+    while d <= fe {
+        if hgrid_active_primary(dc, bz + d, false) {
+        nbz = bz + d
+        break
+    }
+        d += 1i32
+    }
+    let west_x: i32 = dc.hgrid_off_x + bx * spx
+    let east_x: i32 = dc.hgrid_off_x + nbx * spx
+    let north_z: i32 = dc.hgrid_off_z + bz * spz
+    let south_z: i32 = dc.hgrid_off_z + nbz * spz
+    let dens: f64 = unit_f64(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_DENS, bx, bz, 0i32))
+    let cnt_x: i32 = hgrid_select_count(dc.profile.secondary_road_min_count_x, dc.profile.secondary_road_max_count_x, dens, coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_SXC, bx, bz, 0i32))
+    let cnt_z: i32 = hgrid_select_count(dc.profile.secondary_road_min_count_z, dc.profile.secondary_road_max_count_z, dens, coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_SZC, bx, bz, 0i32))
+    let sec_x: Vec<i32> = hgrid_secondary_positions(dc, bx, bz, west_x, east_x - west_x, cnt_x, HGRID_SXP)
+    let sec_z: Vec<i32> = hgrid_secondary_positions(dc, bx, bz, north_z, south_z - north_z, cnt_z, HGRID_SZP)
+    let i: u64 = 0u64
+    while i < sec_x.len() { if sec_x[i] == cx { return .Secondary }
+        i += 1u64 }
+    i = 0u64
+    while i < sec_z.len() { if sec_z[i] == cz { return .Secondary }
+        i += 1u64 }
+    // Tertiary spur inside enclosing sub-cell.
+    if dc.profile.tertiary_road_chance <= 0.0f32 { return .None }
+    let x0: i32 = west_x
+    let x1: i32 = east_x
+    let cell_x: i32 = 0i32
+    i = 0u64
+    while i < sec_x.len() {
+        if cx > sec_x[i] {
+        x0 = sec_x[i]
+        cell_x = (i + 1u64).to_i32()
+    }
+        else if x1 == east_x { x1 = sec_x[i] }
+        i += 1u64
+    }
+    let z0: i32 = north_z
+    let z1: i32 = south_z
+    let cell_z: i32 = 0i32
+    i = 0u64
+    while i < sec_z.len() {
+        if cz > sec_z[i] {
+        z0 = sec_z[i]
+        cell_z = (i + 1u64).to_i32()
+    }
+        else if z1 == south_z { z1 = sec_z[i] }
+        i += 1u64
+    }
+    let cid: i32 = cell_x * 257i32 + cell_z
+    if unit_f64(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_TC, bx, bz, cid)) >= dc.profile.tertiary_road_chance.to_f64() {
+        return .None
+    }
+    let first_dir: i32 = hash_mod(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_TS, bx, bz, cid), 4i32)
+    let chosen: i32 = -1i32
+    let off: i32 = 0i32
+    while off < 4i32 {
+        let dr: i32 = (first_dir + off) % 4i32 // 0=N, 1=E, 2=S, 3=W
+        let vert: bool = dr == 0i32 || dr == 2i32
+        let trans: i32 = if vert { x1 - x0 - 1i32 } else { z1 - z0 - 1i32 }
+        let len_in: i32 = if vert { z1 - z0 - 1i32 } else { x1 - x0 - 1i32 }
+        if trans >= 3i32 && len_in - 1i32 >= dc.profile.tertiary_road_min_length {
+            chosen = dr
+            break
+        }
+        off += 1i32
+    }
+    if chosen < 0i32 { return .None }
+    let vert: bool = chosen == 0i32 || chosen == 2i32
+    let len_in: i32 = if vert { z1 - z0 - 1i32 } else { x1 - x0 - 1i32 }
+    let max_l: i32 = min_i32(dc.profile.tertiary_road_max_length, len_in - 1i32)
+    let min_l: i32 = dc.profile.tertiary_road_min_length
+    if max_l < min_l { return .None }
+    let length: i32 = min_l + hash_mod(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_TL, bx, bz, cid), max_l - min_l + 1i32)
+    if vert {
+        let omin: i32 = x0 + 2i32
+        let omax: i32 = x1 - 2i32
+        if omin > omax { return .None }
+        let ox: i32 = omin + hash_mod(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_TO, bx, bz, cid), omax - omin + 1i32)
+        if cx != ox { return .None }
+        if chosen == 2i32 {
+            if cz > z0 && cz <= z0 + length { return .Tertiary }
+        } else {
+            if cz < z1 && cz >= z1 - length { return .Tertiary }
+        }
+    } else {
+        let omin: i32 = z0 + 2i32
+        let omax: i32 = z1 - 2i32
+        if omin > omax { return .None }
+        let oz: i32 = omin + hash_mod(coord_hash(dc.seed, dc.dim_salt, HGRID_VER, HGRID_TO, bx, bz, cid), omax - omin + 1i32)
+        if cz != oz { return .None }
+        if chosen == 1i32 {
+            if cx > x0 && cx <= x0 + length { return .Tertiary }
+        } else {
+            if cx < x1 && cx >= x1 - length { return .Tertiary }
+        }
+    }
+    .None
+}
+
+// --- Predefined city lookup helpers ---
+
+/// Returns the index of a `PredefinedCityAsset` centered at `(cx, cz)` in `dc.dim_id`, or `NONE_U32`.
+pub fn find_predef_city(reg: AssetRegistry, dim_id: str, cx: i32, cz: i32) -> u32 {
+    let i: u64 = 0u64
+    while i < reg.predef_cities.len() {
+        if reg.predef_cities[i].cx == cx && reg.predef_cities[i].cz == cz && reg.predef_cities[i].dimension == dim_id {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    NONE_U32
+}
+
+/// Returns `(city_idx, bldg_idx, ox, oz)` if `(cx, cz)` is covered by a `PredefBuilding`.
+pub fn find_predef_building(reg: AssetRegistry, dim_id: str, cx: i32, cz: i32) -> Option<(u32, u32, i32, i32)> {
+    let i: u64 = 0u64
+    while i < reg.predef_cities.len() {
+        if reg.predef_cities[i].dimension == dim_id {
+            let pcx: i32 = reg.predef_cities[i].cx
+            let pcz: i32 = reg.predef_cities[i].cz
+            let j: u64 = 0u64
+            while j < reg.predef_cities[i].buildings.len() {
+                let pb: view PredefBuilding = reg.predef_cities[i].buildings.get_view(j) ?? break
+                let rx: i32 = pcx + pb.rel_cx
+                let rz: i32 = pcz + pb.rel_cz
+                if pb.multi {
+                    if reg.multi_idx.lookup(norm_lc_id(pb.building)) is .Some(mi) {
+                        let dx: i32 = reg.multibuildings[mi.to_u64()].dim_x
+                        let dz: i32 = reg.multibuildings[mi.to_u64()].dim_z
+                        if cx >= rx && cx < rx + dx && cz >= rz && cz < rz + dz {
+                            return .Some((i.to_u32(), j.to_u32(), cx - rx, cz - rz))
+                        }
+                    }
+                } else if cx == rx && cz == rz {
+                    return .Some((i.to_u32(), j.to_u32(), 0i32, 0i32))
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `(cx, cz)` is a `PredefStreet`.
+pub fn is_predef_street(reg: AssetRegistry, dim_id: str, cx: i32, cz: i32) -> bool {
+    let i: u64 = 0u64
+    while i < reg.predef_cities.len() {
+        if reg.predef_cities[i].dimension == dim_id {
+            let pcx: i32 = reg.predef_cities[i].cx
+            let pcz: i32 = reg.predef_cities[i].cz
+            let j: u64 = 0u64
+            while j < reg.predef_cities[i].streets.len() {
+                let ps: PredefStreet = reg.predef_cities[i].streets[j]
+                if pcx + ps.rel_cx == cx && pcz + ps.rel_cz == cz { return true }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// --- CitySphere ---
+
+@budget(max_heap_allocs: 0)
+priv fn on_sphere_grid(p: LostCityProfile, cx: i32, cz: i32) -> bool {
+    if p.citysphere_32grid {
+        (cx & 0x1Fi32) == 8i32 && (cz & 0x1Fi32) == 8i32
+    } else {
+        (cx & 0xFi32) == 8i32 && (cz & 0xFi32) == 8i32
+    }
+}
+
+priv fn sphere_radius_at(dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, mut rng: JavaRng) -> f32 {
+    let pi: u32 = find_predef_city(reg, dc.dim_id, cx, cz)
+    if pi != NONE_U32 {
+        return reg.predef_cities[pi.to_u64()].radius.to_f32() * dc.profile.citysphere_factor
+    }
+    let span: i32 = max_i32(1i32, dc.profile.city_maxradius - dc.profile.city_minradius)
+    dc.profile.city_minradius.to_f32() + jrng_next_int(mut rng, span).to_f32() * dc.profile.citysphere_factor
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_intersects_circle(cx: i32, cz: i32, radius: f32, px: i32, pz: i32) -> bool {
+    let sqr: f64 = radius.to_f64() * radius.to_f64()
+    let x0: i32 = cx * 16i32
+    let z0: i32 = cz * 16i32
+    sq_dist_2d(px, pz, x0, z0) <= sqr
+        || sq_dist_2d(px, pz, x0 + 15i32, z0) <= sqr
+        || sq_dist_2d(px, pz, x0, z0 + 15i32) <= sqr
+        || sq_dist_2d(px, pz, x0 + 15i32, z0 + 15i32) <= sqr
+}
+
+priv fn compute_sphere_at_center(dc: DimContext, reg: AssetRegistry, ccx: i32, ccz: i32) -> CitySphere {
+    let rng: JavaRng = jrng_new(chunk_seed(dc.seed, ccx, ccz, 961744153u64, 837971201u64))
+    let base_en: bool = jrng_next_f32(mut rng) < dc.profile.citysphere_chance && on_sphere_grid(dc.profile, ccx, ccz)
+    let radius: f32 = sphere_radius_at(dc, reg, ccx, ccz, mut rng)
+    let px: i32 = ccx * 16i32 + jrng_next_int(mut rng, 16i32) - 8i32
+    let pz: i32 = ccz * 16i32 + jrng_next_int(mut rng, 16i32) - 8i32
+    let py: i32 = dc.profile.groundlevel
+    let en: bool = base_en
+    if en && !dc.profile.citysphere_32grid {
+        let dx: i32 = -16i32
+        while dx <= 16i32 && en {
+            let dz: i32 = -16i32
+            while dz <= 16i32 && en {
+                if dx != 0i32 || dz != 0i32 {
+                    let nx: i32 = ccx + dx
+                    let nz: i32 = ccz + dz
+                    let nr: JavaRng = jrng_new(chunk_seed(dc.seed, nx, nz, 961744153u64, 837971201u64))
+                    let nen: bool = jrng_next_f32(mut nr) < dc.profile.citysphere_chance && on_sphere_grid(dc.profile, nx, nz)
+                    if nen {
+                        let nrad: f32 = sphere_radius_at(dc, reg, nx, nz, mut nr)
+                        let npx: i32 = nx * 16i32 + jrng_next_int(mut nr, 16i32) - 8i32
+                        let npz: i32 = nz * 16i32 + jrng_next_int(mut nr, 16i32) - 8i32
+                        let dist: f64 = std.f64.sqrt(sq_dist_2d(px, pz, npx, npz))
+                        if dist <= (radius + nrad).to_f64() && nrad > radius {
+                            en = false
+                        }
+                    }
+                }
+                dz += 16i32
+            }
+            dx += 16i32
+        }
+    }
+    let mask: u8 = 0u8
+    if en {
+        if jrng_next_f32(mut rng) < dc.profile.citysphere_monorail_chance { mask |= 1u8 }
+        if jrng_next_f32(mut rng) < dc.profile.citysphere_monorail_chance { mask |= 2u8 }
+        if jrng_next_f32(mut rng) < dc.profile.citysphere_monorail_chance { mask |= 4u8 }
+        if jrng_next_f32(mut rng) < dc.profile.citysphere_monorail_chance { mask |= 8u8 }
+    }
+    CitySphere { enabled: en, center_cx: ccx, center_cz: ccz, pos_x: px, pos_y: py, pos_z: pz, radius, mono_mask: mask }
+}
+
+/// Returns the `CitySphere` governing chunk `(cx, cz)` (check `.enabled`).
+pub fn get_city_sphere(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> CitySphere {
+    if !dc_uses_spheres(dc) { return sphere_empty() }
+    let i: u64 = 0u64
+    while i < reg.predef_spheres.len() {
+        let ps: view PredefinedSphereAsset = reg.predef_spheres.get_view(i) ?? break
+        if ps.dimension == dc.dim_id && chunk_intersects_circle(cx, cz, ps.radius.to_f32(), ps.center_x, ps.center_z) {
+            return CitySphere {
+                enabled: true, center_cx: ps.cx, center_cz: ps.cz,
+                pos_x: ps.center_x, pos_y: dc.profile.groundlevel, pos_z: ps.center_z,
+                radius: ps.radius.to_f32(), mono_mask: 0u8,
+            }
+        }
+        i += 1u64
+    }
+    if dc.profile.citysphere_only_predefined { return sphere_empty() }
+    let ccx: i32 = (cx & (-16i32)) + 8i32
+    let ccz: i32 = (cz & (-16i32)) + 8i32
+    let key: u64 = pack_cc(ccx, ccz)
+    if dc.sphere_cache.lookup(key) is .Some(sp) { return sp }
+    let sp: CitySphere = compute_sphere_at_center(dc, reg, ccx, ccz)
+    if dc.sphere_cache.len() >= CACHE_CAP_SMALL { dc.sphere_cache = Map.new<u64, CitySphere>() }
+    dc.sphere_cache.insert(key, sp)
+    sp
+}
+
+/// Returns `true` when chunk `(cx, cz)` intersects an enabled `CitySphere`.
+pub fn sphere_intersects(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+    sp.enabled && chunk_intersects_circle(cx, cz, sp.radius, sp.pos_x, sp.pos_z)
+}
+
+/// Returns `true` when all 4 corners of chunk `(cx, cz)` sit inside `radius - 2`.
+pub fn sphere_fully_inside(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+    if !sp.enabled || sp.radius <= 2.0f32 { return false }
+    let r: f64 = (sp.radius - 2.0f32).to_f64()
+    let sqr: f64 = r * r
+    let x0: i32 = cx * 16i32
+    let z0: i32 = cz * 16i32
+    sq_dist_2d(sp.pos_x, sp.pos_z, x0, z0) <= sqr
+        && sq_dist_2d(sp.pos_x, sp.pos_z, x0 + 15i32, z0) <= sqr
+        && sq_dist_2d(sp.pos_x, sp.pos_z, x0, z0 + 15i32) <= sqr
+        && sq_dist_2d(sp.pos_x, sp.pos_z, x0 + 15i32, z0 + 15i32) <= sqr
+}
+
+/// Returns `true` when chunk `(cx, cz)` straddles a `CitySphere` boundary (1..=3 corners inside).
+pub fn sphere_on_border(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+    if !sp.enabled { return false }
+    let sqr: f64 = sp.radius.to_f64() * sp.radius.to_f64()
+    let x0: i32 = cx * 16i32
+    let z0: i32 = cz * 16i32
+    let cnt: i32 = 0i32
+    if sq_dist_2d(sp.pos_x, sp.pos_z, x0, z0) <= sqr { cnt += 1i32 }
+    if sq_dist_2d(sp.pos_x, sp.pos_z, x0 + 15i32, z0) <= sqr { cnt += 1i32 }
+    if sq_dist_2d(sp.pos_x, sp.pos_z, x0, z0 + 15i32) <= sqr { cnt += 1i32 }
+    if sq_dist_2d(sp.pos_x, sp.pos_z, x0 + 15i32, z0 + 15i32) <= sqr { cnt += 1i32 }
+    cnt > 0i32 && cnt < 4i32
+}
+
+/// Returns relative distance (`0..1+`) from chunk center to its `CitySphere` center.
+pub fn sphere_rel_dist(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> f32 {
+    let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+    if !sp.enabled || sp.radius <= 0.1f32 { return 1.0f32 }
+    let d: f64 = std.f64.sqrt(sq_dist_2d(cx * 16i32 + 8i32, cz * 16i32 + 8i32, sp.pos_x, sp.pos_z))
+    (d / sp.radius.to_f64()).to_f32()
+}
+
+/// Returns `true` when `(cx, cz)` carries an east-west monorail between two `space` spheres.
+pub fn has_horiz_monorail(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if !profile_is_space(dc.profile) || (cz & 0xFi32) != 8i32 { return false }
+    let ok_e: bool = false
+    let x: i32 = cx + 1i32
+    while x < cx + 64i32 {
+        if (x & 0xFi32) == 8i32 {
+            let sp: CitySphere = get_city_sphere(mut dc, reg, x, cz)
+            if sp.enabled {
+                if (sp.mono_mask & 4u8) == 0u8 { return false }
+                ok_e = true
+                break
+            }
+        }
+        x += 1i32
+    }
+    if !ok_e { return false }
+    x = cx - 1i32
+    while x > cx - 64i32 {
+        if (x & 0xFi32) == 8i32 {
+            let sp: CitySphere = get_city_sphere(mut dc, reg, x, cz)
+            if sp.enabled {
+                return (sp.mono_mask & 8u8) != 0u8
+            }
+        }
+        x -= 1i32
+    }
+    false
+}
+
+/// Returns `true` when `(cx, cz)` carries a north-south monorail between two `space` spheres.
+pub fn has_vert_monorail(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if !profile_is_space(dc.profile) || (cx & 0xFi32) != 8i32 { return false }
+    let ok_s: bool = false
+    let z: i32 = cz + 1i32
+    while z < cz + 64i32 {
+        if (z & 0xFi32) == 8i32 {
+            let sp: CitySphere = get_city_sphere(mut dc, reg, cx, z)
+            if sp.enabled {
+                if (sp.mono_mask & 1u8) == 0u8 { return false }
+                ok_s = true
+                break
+            }
+        }
+        z += 1i32
+    }
+    if !ok_s { return false }
+    z = cz - 1i32
+    while z > cz - 64i32 {
+        if (z & 0xFi32) == 8i32 {
+            let sp: CitySphere = get_city_sphere(mut dc, reg, cx, z)
+            if sp.enabled {
+                return (sp.mono_mask & 2u8) != 0u8
+            }
+        }
+        z -= 1i32
+    }
+    false
+}
+
+/// Returns `true` when `(cx, cz)` is a non-station monorail chunk outside a sphere interior.
+pub fn has_non_station_monorail(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if !profile_is_space(dc.profile) { return false }
+    if sphere_fully_inside(mut dc, reg, cx, cz) { return false }
+    has_horiz_monorail(mut dc, reg, cx, cz) || has_vert_monorail(mut dc, reg, cx, cz)
+}
+
+/// Returns `true` when `(cx, cz)` hosts a monorail station just inside a sphere wall.
+pub fn has_monorail_station(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if !profile_is_space(dc.profile) { return false }
+    if !sphere_fully_inside(mut dc, reg, cx, cz) { return false }
+    has_non_station_monorail(mut dc, reg, cx - 1i32, cz)
+        || has_non_station_monorail(mut dc, reg, cx + 1i32, cz)
+        || has_non_station_monorail(mut dc, reg, cx, cz - 1i32)
+        || has_non_station_monorail(mut dc, reg, cx, cz + 1i32)
+}
+
+/// Returns `true` when chunk `(cx, cz)` uses `dc.outside_profile`.
+pub fn is_outside_chunk(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    dc.has_outside && dc_uses_spheres(dc) && !sphere_intersects(mut dc, reg, cx, cz)
+}
+
+// --- City ---
+
+/// Returns `true` when `(cx, cz)` is a city center.
+pub fn is_city_center(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if find_predef_city(reg, dc.dim_id, cx, cz) != NONE_U32 { return true }
+    let rng: JavaRng = jrng_new(chunk_seed(0u64, cx, cz, 295075153u64, 797003437u64))
+    if dc_uses_spheres(dc) {
+        let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+        if !sp.enabled {
+            return jrng_next_f64(mut rng) < dc.outside_profile.city_chance
+        }
+        if sp.center_cx == cx && sp.center_cz == cz {
+            return jrng_next_f64(mut rng) < dc.profile.city_chance
+        }
+        return false
+    }
+    jrng_next_f64(mut rng) < dc.profile.city_chance
+}
+
+/// Returns the city radius in blocks for city center `(cx, cz)`.
+pub fn city_radius(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> f32 {
+    let pi: u32 = find_predef_city(reg, dc.dim_id, cx, cz)
+    if pi != NONE_U32 { return reg.predef_cities[pi.to_u64()].radius.to_f32() }
+    let rng: JavaRng = jrng_new(chunk_seed(0u64, cx, cz, 295075153u64, 100001653u64))
+    let out: bool = is_outside_chunk(mut dc, reg, cx, cz)
+    let mn: i32 = if out { dc.outside_profile.city_minradius } else { dc.profile.city_minradius }
+    let mx: i32 = if out { dc.outside_profile.city_maxradius } else { dc.profile.city_maxradius }
+    let span: i32 = max_i32(1i32, mx - mn)
+    (mn + jrng_next_int(mut rng, span)).to_f32()
+}
+
+/// Computes and caches the city factor (`0.0..=1.0`) for chunk `(cx, cz)`.
+pub fn get_city_factor(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> f32 {
+    let key: u64 = pack_cc(cx, cz)
+    if dc.factor_cache.lookup(key) is .Some(f) { return f }
+    if find_predef_building(reg, dc.dim_id, cx, cz).is_some() || is_predef_street(reg, dc.dim_id, cx, cz) {
+        dc.factor_cache.insert(key, 1.0f32)
+        return 1.0f32
+    }
+    let out: bool = is_outside_chunk(mut dc, reg, cx, cz)
+    let c_chance: f64 = if out { dc.outside_profile.city_chance } else { dc.profile.city_chance }
+    let c_maxr: i32 = if out { dc.outside_profile.city_maxradius } else { dc.profile.city_maxradius }
+    let c_minh: i32 = if out { dc.outside_profile.city_minheight } else { dc.profile.city_minheight }
+    let c_maxh: i32 = if out { dc.outside_profile.city_maxheight } else { dc.profile.city_maxheight }
+    let factor: f32 = 0.0f32
+    if c_chance < 0.0f64 {
+        let sc: f64 = if out { dc.outside_profile.city_perlin_scale } else { dc.profile.city_perlin_scale }
+        let of: f64 = if out { dc.outside_profile.city_perlin_offset } else { dc.profile.city_perlin_offset }
+        let isc: f64 = if out { dc.outside_profile.city_perlin_innerscale } else { dc.profile.city_perlin_innerscale }
+        factor = rarity_city_factor(dc.rarity_noise, cx, cz, sc, of, isc)
+    } else if c_chance > 0.0f64 || !reg.predef_cities.is_empty() {
+        let offset: i32 = min_i32(20i32, (c_maxr + 15i32) / 16i32)
+        let can_early: bool = dc.biome_oracle.is_empty() && dc.profile.city_spawn_distance2 <= 0i32
+        let ix: i32 = cx - offset
+        while ix <= cx + offset && !(can_early && factor >= 1.0f32) {
+            let iz: i32 = cz - offset
+            while iz <= cz + offset {
+                if is_outside_chunk(mut dc, reg, ix, iz) == out && is_city_center(mut dc, reg, ix, iz) {
+                    let rad: f32 = city_radius(mut dc, reg, ix, iz)
+                    let sq: f64 = sq_dist_2d(ix * 16i32, iz * 16i32, cx * 16i32, cz * 16i32)
+                    let r2: f64 = rad.to_f64() * rad.to_f64()
+                    if sq < r2 {
+                        let d: f32 = std.f64.sqrt(sq).to_f32()
+                        factor += (rad - d) / rad
+                    }
+                }
+                iz += 1i32
+            }
+            ix += 1i32
+        }
+    }
+    if factor > 0.0001f32 {
+        let h: i32 = dc_height(dc, cx, cz)
+        if h < c_minh || h > c_maxh { factor = 0.0f32 }
+    }
+    if factor > 0.0001f32 && dc.worldstyle_idx != NONE_U32 {
+        let bm: BiomeKind = dc_biome(dc, cx, cz)
+        let ws: view WorldStyleAsset = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) ?? return 0.0f32
+        let i: u64 = 0u64
+        while i < ws.biome_mults.len() {
+            if biome_matches(ws.biome_mults[i].biomes, bm) {
+                factor *= ws.biome_mults[i].multiplier
+            }
+            i += 1u64
+        }
+    }
+    let sd1: i32 = if out { dc.outside_profile.city_spawn_distance1 } else { dc.profile.city_spawn_distance1 }
+    let sd2: i32 = if out { dc.outside_profile.city_spawn_distance2 } else { dc.profile.city_spawn_distance2 }
+    if sd2 > 0i32 && sd2 > sd1 {
+        let sm1: f64 = if out { dc.outside_profile.city_spawn_multiplier1 } else { dc.profile.city_spawn_multiplier1 }
+        let sm2: f64 = if out { dc.outside_profile.city_spawn_multiplier2 } else { dc.profile.city_spawn_multiplier2 }
+        let dist: f64 = std.f64.sqrt(sq_dist_2d(0i32, 0i32, cx * 16i32, cz * 16i32))
+        let fd: f64 = if dist <= sd1.to_f64() { sm1 }
+            else if dist >= sd2.to_f64() { sm2 }
+            else { sm1 + ((dist - sd1.to_f64()) / (sd2 - sd1).to_f64()) * (sm2 - sm1) }
+        factor *= fd.to_f32()
+    }
+    let res: f32 = clamp_f32(factor, 0.0f32, 1.0f32)
+    if dc.factor_cache.len() >= CACHE_CAP_MED { dc.factor_cache = Map.new<u64, f32>() }
+    dc.factor_cache.insert(key, res)
+    res
+}
+
+/// Returns `true` when `(cx, cz)` is a raw city chunk (before structure avoidance).
+pub fn is_city_raw(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if dc_biome(dc, cx, cz).code == 7u8 { return false }
+    if dc_uses_spheres(dc) {
+        if sphere_on_border(mut dc, reg, cx, cz) { return false }
+        if has_monorail_station(mut dc, reg, cx, cz) { return false }
+    }
+    let out: bool = is_outside_chunk(mut dc, reg, cx, cz)
+    let thr: f32 = if out { dc.outside_profile.city_threshold } else { dc.profile.city_threshold }
+    get_city_factor(mut dc, reg, cx, cz) > thr
+}
+
+/// Maps terrain height to a `0..=8` city level using `p.city_level*_height`.
+@budget(max_heap_allocs: 0)
+pub fn level_for_height(p: LostCityProfile, h: i32) -> i32 {
+    if h < p.city_level0_height { 0i32 }
+    else if h < p.city_level1_height { 1i32 }
+    else if h < p.city_level2_height { 2i32 }
+    else if h < p.city_level3_height { 3i32 }
+    else if h < p.city_level4_height { 4i32 }
+    else if h < p.city_level5_height { 5i32 }
+    else if h < p.city_level6_height { 6i32 }
+    else if h < p.city_level7_height { 7i32 }
+    else { 8i32 }
+}
+
+/// Computes the deterministic city level (`0..=8`) for chunk `(cx, cz)`.
+pub fn get_city_level(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> i32 {
+    if profile_is_space(dc.profile) || profile_is_void_spheres(dc.profile) {
+        if sphere_intersects(mut dc, reg, cx, cz) {
+            let dist: f32 = sphere_rel_dist(mut dc, reg, cx, cz)
+            let rng: JavaRng = jrng_new(chunk_seed(dc.seed, cx, cz, 217645177u64, 817505771u64))
+            if dist < 0.3f32 { return 2i32 + jrng_next_int(mut rng, 2i32) }
+            if dist < 0.4f32 { return 1i32 + jrng_next_int(mut rng, 2i32) }
+            if dist < 0.6f32 { return jrng_next_int(mut rng, 2i32) }
+            return 0i32
+        }
+        return level_for_height(dc.outside_profile, dc_height(dc, cx, cz))
+    }
+    level_for_height(dc.profile, dc_height(dc, cx, cz))
+}
+
+priv fn pick_ws_citystyle(dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, mut rng: JavaRng) -> str {
+    if dc.worldstyle_idx == NONE_U32 { return "citystyle_standard" }
+    let ws: view WorldStyleAsset = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) ?? return "citystyle_standard"
+    let bm: BiomeKind = dc_biome(dc, cx, cz)
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < ws.city_styles.len() {
+        if biome_matches(ws.city_styles[i].biomes, bm) { total += ws.city_styles[i].factor }
+        i += 1u64
+    }
+    if total <= 0.0f32 { return "citystyle_standard" }
+    let r: f32 = jrng_next_f32(mut rng) * total
+    let last: str = "citystyle_standard"
+    i = 0u64
+    while i < ws.city_styles.len() {
+        if biome_matches(ws.city_styles[i].biomes, bm) {
+            last = ws.city_styles[i].citystyle.clone()
+            r -= ws.city_styles[i].factor
+            if r <= 0.0f32 { return last }
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// Resolves the `CityStyleAsset` index for chunk `(cx, cz)`.
+pub fn get_city_style_idx(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> u32 {
+    let out: bool = is_outside_chunk(mut dc, reg, cx, cz)
+    let st_thr: f32 = if out { dc.outside_profile.city_style_threshold } else { dc.profile.city_style_threshold }
+    let st_alt: str = if out { dc.outside_profile.city_style_alternative.clone() } else { dc.profile.city_style_alternative.clone() }
+    let rng: JavaRng = jrng_new(chunk_seed(dc.seed, cx, cz, 217645177u64, 593441843u64))
+    let f: f32 = get_city_factor(mut dc, reg, cx, cz)
+    if st_thr > 0.0f32 && !st_alt.is_empty() && f < st_thr {
+        return find_citystyle_idx(reg, st_alt)
+    }
+    let pi: u32 = find_predef_city(reg, dc.dim_id, cx, cz)
+    if pi != NONE_U32 && !reg.predef_cities[pi.to_u64()].city_style.is_empty() {
+        return find_citystyle_idx(reg, reg.predef_cities[pi.to_u64()].city_style)
+    }
+    let name: str = pick_ws_citystyle(dc, reg, cx, cz, mut rng)
+    find_citystyle_idx(reg, name)
+}
+
+// --- Highways (Legacy + IntercityNetworkV1) ---
+
+@budget(max_heap_allocs: 0)
+priv fn legacy_has_hw(dc: DimContext, cx: i32, cz: i32, is_x: bool) -> bool {
+    let ms: f64 = if dc.profile.highway_mainperlin_scale < 0.1f32 { 0.1f64 } else { dc.profile.highway_mainperlin_scale.to_f64() }
+    let ss: f64 = if dc.profile.highway_secondaryperlin_scale < 0.1f32 { 0.1f64 } else { dc.profile.highway_secondaryperlin_scale.to_f64() }
+    let v: f64 = if is_x {
+        perlin_value(dc.highway_noise, cx.to_f64() / ms, cz.to_f64() / ss)
+    } else {
+        perlin_value(dc.highway_noise, cx.to_f64() / ss, cz.to_f64() / ms)
+    }
+    v > dc.profile.highway_perlin_factor.to_f64()
+}
+
+priv fn legacy_hw_level(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, is_x: bool) -> i32 {
+    let mask: i32 = dc.profile.highway_distance_mask
+    if mask <= 0i32 { return -1i32 }
+    let perp: i32 = if is_x { cz } else { cx }
+    if (perp & mask) != 0i32 { return -1i32 }
+    if dc_uses_spheres(dc) && sphere_intersects(mut dc, reg, cx, cz) { return -1i32 }
+    if !legacy_has_hw(dc, cx, cz, is_x) { return -1i32 }
+    let lo: i32 = if is_x { cx } else { cz }
+    let hi: i32 = lo
+    let steps: i32 = 0i32
+    while steps < 256i32 {
+        let nx: i32 = if is_x { lo - 1i32 } else { cx }
+        let nz: i32 = if is_x { cz } else { lo - 1i32 }
+        if !legacy_has_hw(dc, nx, nz, is_x) { break }
+        lo -= 1i32
+        steps += 1i32
+    }
+    steps = 0i32
+    while steps < 256i32 {
+        let nx: i32 = if is_x { hi + 1i32 } else { cx }
+        let nz: i32 = if is_x { cz } else { hi + 1i32 }
+        if !legacy_has_hw(dc, nx, nz, is_x) { break }
+        hi += 1i32
+        steps += 1i32
+    }
+    if hi - lo < 5i32 { return -1i32 }
+    let lx: i32 = if is_x { lo } else { cx }
+    let lz: i32 = if is_x { cz } else { lo }
+    let hx: i32 = if is_x { hi } else { cx }
+    let hz: i32 = if is_x { cz } else { hi }
+    let c_lo: bool = is_city_raw(mut dc, reg, lx, lz)
+    let c_hi: bool = is_city_raw(mut dc, reg, hx, hz)
+    let valid: bool = if dc.profile.highway_requires_two_cities { c_lo && c_hi } else { c_lo || c_hi }
+    if !valid { return -1i32 }
+    let lv_lo: i32 = get_city_level(mut dc, reg, lx, lz)
+    let lv_hi: i32 = get_city_level(mut dc, reg, hx, hz)
+    match dc.profile.highway_level_from_cities_mode {
+        0i32 => lv_lo,
+        1i32 => min_i32(lv_lo, lv_hi),
+        2i32 => max_i32(lv_lo, lv_hi),
+        4i32 => dc.profile.highway_network_level,
+        _ => (lv_lo + lv_hi) / 2i32,
+    }
+}
+
+priv fn approx_potential(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> i32 {
+    let f: f32 = get_city_factor(mut dc, reg, cx, cz)
+    (f * 10000.0f32).to_i32()
+}
+
+priv fn inter_get_hub(mut dc: DimContext, reg: AssetRegistry, cell_x: i32, cell_z: i32) -> HighwayHub {
+    let key: u64 = pack_cc(cell_x, cell_z)
+    if dc.hub_cache.lookup(key) is .Some(h) { return h }
+    let cs: i32 = max_i32(16i32, dc.profile.highway_planning_cell_size)
+    let sp: i32 = clamp_i32(dc.profile.highway_hub_sample_spacing, 4i32, cs)
+    let min_sc: i32 = (dc.profile.highway_hub_minimum_potential * 10000.0f32).to_i32()
+    let x0: i32 = cell_x * cs
+    let z0: i32 = cell_z * cs
+    let best_sc: i32 = -1i32
+    let best_x: i32 = x0 + cs / 2i32
+    let best_z: i32 = z0 + cs / 2i32
+    let best_tie: u64 = 0u64
+    let sx: i32 = sp / 2i32
+    while sx < cs {
+        let sz: i32 = sp / 2i32
+        while sz < cs {
+            let cx: i32 = x0 + sx
+            let cz: i32 = z0 + sz
+            let sc: i32 = approx_potential(mut dc, reg, cx, cz)
+            if sc >= min_sc {
+                let tie: u64 = coord_hash(dc.seed, dc.dim_salt, INTER_VER, INTER_HUB_POS, cx, cz, 0i32)
+                if sc > best_sc || (sc == best_sc && tie < best_tie) {
+                    best_sc = sc
+                    best_x = cx
+                    best_z = cz
+                    best_tie = tie
+                }
+            }
+            sz += sp
+        }
+        sx += sp
+    }
+    let hub: HighwayHub = HighwayHub { valid: best_sc >= min_sc, cell_x, cell_z, cx: best_x, cz: best_z, score: max_i32(0i32, best_sc) }
+    if dc.hub_cache.len() >= CACHE_CAP_SMALL { dc.hub_cache = Map.new<u64, HighwayHub>() }
+    dc.hub_cache.insert(key, hub)
+    hub
+}
+
+priv fn inter_select_neighbors(mut dc: DimContext, reg: AssetRegistry, h: HighwayHub) -> Vec<HighwayHub> {
+    let out: Vec<HighwayHub> = Vec.new<HighwayHub>()
+    if !h.valid { return out }
+    let rad: i32 = clamp_i32(dc.profile.highway_hub_search_radius_cells, 1i32, 3i32)
+    let min_d: f64 = dc.profile.highway_minimum_hub_distance.to_f64()
+    let max_d: f64 = dc.profile.highway_maximum_hub_distance.to_f64()
+    let max_conn: u64 = clamp_i32(dc.profile.highway_maximum_connections_per_hub, 0i32, 4i32).to_u64()
+    if max_conn == 0u64 { return out }
+    let cands: Vec<HighwayHub> = Vec.new<HighwayHub>()
+    let dists: Vec<f64> = Vec.new<f64>()
+    let dx: i32 = -rad
+    while dx <= rad {
+        let dz: i32 = -rad
+        while dz <= rad {
+            if dx != 0i32 || dz != 0i32 {
+                let nb: HighwayHub = inter_get_hub(mut dc, reg, h.cell_x + dx, h.cell_z + dz)
+                if nb.valid {
+                    let d: f64 = std.f64.sqrt(sq_dist_2d(h.cx, h.cz, nb.cx, nb.cz))
+                    let man: i32 = abs_i32(h.cx - nb.cx) + abs_i32(h.cz - nb.cz)
+                    if d >= min_d && d <= max_d && man >= dc.profile.highway_minimum_route_length {
+                        let jitter: f64 = unit_f64(coord_hash(dc.seed, dc.dim_salt, INTER_VER, INTER_RANK, h.cell_x + nb.cell_x, h.cell_z + nb.cell_z, 0i32)) * 16.0f64
+                        cands.push(nb)
+                        dists.push(d + jitter)
+                    }
+                }
+            }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    // Sort by ascending (dist + jitter).
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let kc: HighwayHub = cands[i]
+        let kd: f64 = dists[i]
+        let j: u64 = i
+        while j > 0u64 && dists[j - 1u64] > kd {
+            cands[j] = cands[j - 1u64]
+            dists[j] = dists[j - 1u64]
+            j -= 1u64
+        }
+        cands[j] = kc
+        dists[j] = kd
+        i += 1u64
+    }
+    // Prefer distinct quadrant sectors.
+    let used_sec: u8 = 0u8
+    i = 0u64
+    while i < cands.len() && out.len() < max_conn {
+        let nb: HighwayHub = cands[i]
+        let sx: u8 = if nb.cx >= h.cx { 1u8 } else { 0u8 }
+        let sz: u8 = if nb.cz >= h.cz { 2u8 } else { 0u8 }
+        let bit: u8 = 1u8 << (sx | sz)
+        if (used_sec & bit) == 0u8 {
+            used_sec |= bit
+            out.push(nb)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cands.len() && out.len() < max_conn {
+        let nb: HighwayHub = cands[i]
+        let dup: bool = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j].cell_x == nb.cell_x && out[j].cell_z == nb.cell_z { dup = true }
+            j += 1u64
+        }
+        if !dup { out.push(nb) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn inter_route_penalty(mut dc: DimContext, reg: AssetRegistry, ax: i32, az: i32, bx: i32, bz: i32, ex: i32, ez: i32) -> f64 {
+    let w: f64 = dc.profile.highway_route_city_penalty.to_f64()
+    if w <= 0.0f64 { return 0.0f64 }
+    let p: f64 = 0.0f64
+    p += get_city_factor(mut dc, reg, bx, bz).to_f64()
+    p += get_city_factor(mut dc, reg, (ax + bx) / 2i32, (az + bz) / 2i32).to_f64()
+    p += get_city_factor(mut dc, reg, (bx + ex) / 2i32, (bz + ez) / 2i32).to_f64()
+    p * w
+}
+
+priv fn inter_owned_routes(mut dc: DimContext, reg: AssetRegistry, cell_x: i32, cell_z: i32) -> Vec<HighwayRoute> {
+    let key: u64 = pack_cc(cell_x, cell_z)
+    if dc.route_cache.lookup(key) is .Some(existing) {
+        let cp: Vec<HighwayRoute> = Vec.with_capacity<HighwayRoute>(existing.len())
+        let i: u64 = 0u64
+        while i < existing.len() {
+        cp.push(existing[i])
+        i += 1u64
+    }
+        return cp
+    }
+    let routes: Vec<HighwayRoute> = Vec.new<HighwayRoute>()
+    let a: HighwayHub = inter_get_hub(mut dc, reg, cell_x, cell_z)
+    if a.valid {
+        let nbs: Vec<HighwayHub> = inter_select_neighbors(mut dc, reg, a)
+        let i: u64 = 0u64
+        while i < nbs.len() {
+            let b: HighwayHub = nbs[i]
+            // Lexicographically smaller cell owns the undirected route.
+            if a.cell_x < b.cell_x || (a.cell_x == b.cell_x && a.cell_z < b.cell_z) {
+                let bnbs: Vec<HighwayHub> = inter_select_neighbors(mut dc, reg, b)
+                let mutual: bool = false
+                let j: u64 = 0u64
+                while j < bnbs.len() {
+                    if bnbs[j].cell_x == a.cell_x && bnbs[j].cell_z == a.cell_z { mutual = true }
+                    j += 1u64
+                }
+                if mutual {
+                    let p1: f64 = inter_route_penalty(mut dc, reg, a.cx, a.cz, b.cx, a.cz, b.cx, b.cz)
+                    let p2: f64 = inter_route_penalty(mut dc, reg, a.cx, a.cz, a.cx, b.cz, b.cx, b.cz)
+                    let x_first: bool = if p1 < p2 { true } else if p2 < p1 { false } else {
+                        (coord_hash(dc.seed, dc.dim_salt, INTER_VER, INTER_SHAPE, a.cx, a.cz, b.cx ^ b.cz) & 1u64) == 0u64
+                    }
+                    let bx: i32 = if x_first { b.cx } else { a.cx }
+                    let bz: i32 = if x_first { a.cz } else { b.cz }
+                    let lv_a: i32 = get_city_level(mut dc, reg, a.cx, a.cz)
+                    let lv_b: i32 = get_city_level(mut dc, reg, b.cx, b.cz)
+                    let lv: i32 = match dc.profile.highway_level_from_cities_mode {
+                        0i32 => lv_a,
+                        1i32 => min_i32(lv_a, lv_b),
+                        2i32 => max_i32(lv_a, lv_b),
+                        4i32 => dc.profile.highway_network_level,
+                        _ => (lv_a + lv_b) / 2i32,
+                    }
+                    routes.push(HighwayRoute { ax: a.cx, az: a.cz, bx, bz, ex: b.cx, ez: b.cz, level: lv })
+                }
+            }
+            i += 1u64
+        }
+    }
+    if dc.route_cache.len() >= CACHE_CAP_SMALL { dc.route_cache = Map.new<u64, Vec<HighwayRoute>>() }
+    let save: Vec<HighwayRoute> = Vec.with_capacity<HighwayRoute>(routes.len())
+    let i: u64 = 0u64
+    while i < routes.len() {
+        save.push(routes[i])
+        i += 1u64
+    }
+    dc.route_cache.insert(key, move save)
+    routes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_seg(mut info: HighwayInfo, cx: i32, cz: i32, x0: i32, z0: i32, x1: i32, z1: i32, lv: i32) {
+    if z0 == z1 && x0 != x1 && cz == z0 {
+        let mn: i32 = min_i32(x0, x1)
+        let mx: i32 = max_i32(x0, x1)
+        if cx >= mn && cx <= mx {
+            info.x_level = lv
+            if cx > mn { info.conn_mask |= HW_CONN_W }
+            if cx < mx { info.conn_mask |= HW_CONN_E }
+        }
+    } else if x0 == x1 && z0 != z1 && cx == x0 {
+        let mn: i32 = min_i32(z0, z1)
+        let mx: i32 = max_i32(z0, z1)
+        if cz >= mn && cz <= mx {
+            info.z_level = lv
+            if cz > mn { info.conn_mask |= HW_CONN_N }
+            if cz < mx { info.conn_mask |= HW_CONN_S }
+        }
+    }
+}
+
+/// Returns the deterministic `HighwayInfo` for chunk `(cx, cz)`.
+pub fn get_highway_info(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> HighwayInfo {
+    let key: u64 = pack_cc(cx, cz)
+    if dc.hw_cache.lookup(key) is .Some(h) { return h }
+    let res: HighwayInfo = highway_none()
+    if dc.highway_mode == .IntercityNetworkV1 && dc.profile.highway_distance_mask > 0i32 {
+        if !(dc_uses_spheres(dc) && sphere_intersects(mut dc, reg, cx, cz)) {
+            let cs: i32 = max_i32(16i32, dc.profile.highway_planning_cell_size)
+            let rad: i32 = clamp_i32(dc.profile.highway_hub_search_radius_cells, 1i32, 3i32)
+            let ccx: i32 = floor_div_i32(cx, cs)
+            let ccz: i32 = floor_div_i32(cz, cs)
+            let dx: i32 = -rad
+            while dx <= rad {
+                let dz: i32 = -rad
+                while dz <= rad {
+                    let rs: Vec<HighwayRoute> = inter_owned_routes(mut dc, reg, ccx + dx, ccz + dz)
+                    let i: u64 = 0u64
+                    while i < rs.len() {
+                        let rt: HighwayRoute = rs[i]
+                        apply_seg(mut res, cx, cz, rt.ax, rt.az, rt.bx, rt.bz, rt.level)
+                        apply_seg(mut res, cx, cz, rt.bx, rt.bz, rt.ex, rt.ez, rt.level)
+                        i += 1u64
+                    }
+                    dz += 1i32
+                }
+                dx += 1i32
+            }
+        }
+    } else if dc.highway_mode == .Legacy {
+        let xl: i32 = legacy_hw_level(mut dc, reg, cx, cz, true)
+        let zl: i32 = legacy_hw_level(mut dc, reg, cx, cz, false)
+        res = HighwayInfo { x_level: xl, z_level: zl, conn_mask: if xl >= 0i32 && xl == zl { 0xFu8 } else { 0u8 } }
+    }
+    if dc.hw_cache.len() >= CACHE_CAP_MED { dc.hw_cache = Map.new<u64, HighwayInfo>() }
+    dc.hw_cache.insert(key, res)
+    res
+}
+
+// --- Railway ---
+
+/// Returns the underground railway level for `p` (`-3 + p.railway_level_offset`).
+@budget(max_heap_allocs: 0)
+pub fn railway_level(p: LostCityProfile) -> i32 {
+    BASE_RAILWAY_LEVEL_OFFSET + p.railway_level_offset
+}
+
+priv fn rail_station_type(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, r: f32, rails: i32, open_roof: bool) -> RailChunkInfo {
+    let rl: i32 = railway_level(dc.profile)
+    if !dc.profile.railway_stations_enabled {
+        return RailChunkInfo { kind: .Horizontal, dir: .Bi, level: rl, rails, open_roof: false }
+    }
+    let cl: i32 = get_city_level(mut dc, reg, cx, cz)
+    let max_desc: i32 = dc.profile.railway_spacing_east_west - 2i32
+    if cl > 2i32 || cl - rl > max_desc || !dc.profile.railway_surface_stations_enabled {
+        return RailChunkInfo { kind: .StationUnderground, dir: .Bi, level: rl, rails, open_roof: false }
+    }
+    let hw: HighwayInfo = get_highway_info(mut dc, reg, cx, cz)
+    let hww: HighwayInfo = get_highway_info(mut dc, reg, cx - 1i32, cz)
+    let hwe: HighwayInfo = get_highway_info(mut dc, reg, cx + 1i32, cz)
+    if (hw.x_level != -1i32 && cl >= hw.x_level) || (hw.z_level != -1i32 && cl >= hw.z_level)
+        || (hww.z_level != -1i32 && cl >= hww.z_level) || (hwe.z_level != -1i32 && cl >= hwe.z_level) {
+        return RailChunkInfo { kind: .StationUnderground, dir: .Bi, level: rl, rails, open_roof: false }
+    }
+    if r < 0.5f32 {
+        RailChunkInfo { kind: .StationSurface, dir: .Bi, level: cl, rails, open_roof }
+    } else {
+        RailChunkInfo { kind: .StationUnderground, dir: .Bi, level: rl, rails, open_roof: false }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rail_start_desc(adj: RailChunkInfo, dir: RailDir, rl: i32) -> RailChunkInfo {
+    let diff: i32 = adj.level - rl
+    if (diff & 1i32) == 1i32 {
+        RailChunkInfo { kind: .DownOneFromSurface, dir, level: adj.level - 1i32, rails: adj.rails, open_roof: false }
+    } else {
+        RailChunkInfo { kind: .DownTwoFromSurface, dir, level: adj.level - 2i32, rails: adj.rails, open_roof: false }
+    }
+}
+
+priv fn rail_test_adj(mut dc: DimContext, reg: AssetRegistry, r0: f32, adj: RailChunkInfo, dir: RailDir, next_cx: i32, next_cz: i32) -> RailChunkInfo {
+    let rl: i32 = railway_level(dc.profile)
+    let r: f32 = r0
+    match adj.kind {
+        .None => rail_none(),
+        .StationSurface => {
+            let hw: HighwayInfo = get_highway_info(mut dc, reg, next_cx, next_cz)
+            if (hw.x_level != -1i32 && adj.level == hw.x_level) || (hw.z_level != -1i32 && adj.level == hw.z_level) {
+                r = 1.0f32
+            }
+            let max_after: i32 = dc.profile.railway_spacing_east_west - 4i32
+            if r < 0.4f32 && adj.level - rl <= max_after {
+                RailChunkInfo { kind: .StationExtSurface, dir, level: adj.level, rails: adj.rails, open_roof: false }
+            } else {
+                rail_start_desc(adj, dir, rl)
+            }
+        },
+        .StationUnderground => {
+            if r < 0.4f32 {
+                RailChunkInfo { kind: .StationExtUnderground, dir, level: adj.level, rails: adj.rails, open_roof: false }
+            } else {
+                RailChunkInfo { kind: .Horizontal, dir, level: adj.level, rails: adj.rails, open_roof: false }
+            }
+        },
+        .StationExtSurface => rail_start_desc(adj, dir, rl),
+        .StationExtUnderground => RailChunkInfo { kind: .Horizontal, dir, level: adj.level, rails: adj.rails, open_roof: false },
+        .DownFurther => {
+            if adj.level <= rl { RailChunkInfo { kind: .Horizontal, dir, level: rl, rails: adj.rails, open_roof: false } }
+            else { RailChunkInfo { kind: .DownFurther, dir, level: adj.level - 2i32, rails: adj.rails, open_roof: false } }
+        },
+        .DownOneFromSurface => {
+            if adj.level <= rl { RailChunkInfo { kind: .Horizontal, dir, level: rl, rails: adj.rails, open_roof: false } }
+            else { RailChunkInfo { kind: .DownFurther, dir, level: adj.level - 2i32, rails: adj.rails, open_roof: false } }
+        },
+        .DownTwoFromSurface => {
+            if adj.level <= rl { RailChunkInfo { kind: .Horizontal, dir, level: rl, rails: adj.rails, open_roof: false } }
+            else { RailChunkInfo { kind: .DownFurther, dir, level: adj.level - 2i32, rails: adj.rails, open_roof: false } }
+        },
+        .RailsEndHere => {
+            if dir == adj.dir { RailChunkInfo { kind: .Horizontal, dir, level: adj.level, rails: adj.rails, open_roof: false } }
+            else { rail_none() }
+        },
+        .Horizontal => adj,
+        _ => rail_none(),
+    }
+}
+
+/// Computes and caches the deterministic `RailChunkInfo` for chunk `(cx, cz)`.
+pub fn get_rail_info(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> RailChunkInfo {
+    if !dc.profile.railways_enabled { return rail_none() }
+    let key: u64 = pack_cc(cx, cz)
+    if dc.rail_cache.lookup(key) is .Some(ri) { return ri }
+    let res: RailChunkInfo = compute_rail_info(mut dc, reg, cx, cz)
+    if dc.rail_cache.len() >= CACHE_CAP_MED { dc.rail_cache = Map.new<u64, RailChunkInfo>() }
+    dc.rail_cache.insert(key, res)
+    res
+}
+
+priv fn compute_rail_info(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> RailChunkInfo {
+    let rng: QualityRng = qrng_new(chunk_seed(dc.seed, cx, cz, 43600002517u64, 2600003897u64))
+    let r: f32 = qrng_next_f32(mut rng)
+    let rl: i32 = railway_level(dc.profile)
+    let sx: i32 = clamp_i32(dc.profile.railway_spacing_east_west, MIN_RAILWAY_SPACING, MAX_RAILWAY_SPACING)
+    let sz: i32 = clamp_i32(dc.profile.railway_spacing_north_south, MIN_RAILWAY_SPACING, MAX_RAILWAY_SPACING)
+    let hsx: i32 = sx / 2i32
+    let mx: i32 = floor_mod_i32(cx + 1i32, sx * 2i32)
+    let mz: i32 = floor_mod_i32(cz + 1i32, sz * 2i32)
+    let can_end: bool = dc.profile.railways_can_end
+    if mx == 0i32 && mz == sz {
+        if !is_city_raw(mut dc, reg, cx, cz) {
+            if can_end {
+                let ce: bool = is_city_raw(mut dc, reg, cx + sx, cz) || is_city_raw(mut dc, reg, cx + sx, cz - sz) || is_city_raw(mut dc, reg, cx + sx, cz + sz)
+                let cw: bool = is_city_raw(mut dc, reg, cx - sx, cz) || is_city_raw(mut dc, reg, cx - sx, cz - sz) || is_city_raw(mut dc, reg, cx - sx, cz + sz)
+                if !ce && !cw { return rail_none() }
+                if !ce { return RailChunkInfo { kind: .RailsEndHere, dir: .West, level: rl, rails: 3i32, open_roof: false } }
+                if !cw { return RailChunkInfo { kind: .RailsEndHere, dir: .East, level: rl, rails: 3i32, open_roof: false } }
+            }
+            return RailChunkInfo { kind: .Horizontal, dir: .Bi, level: rl, rails: 3i32, open_roof: false }
+        }
+        return rail_station_type(mut dc, reg, cx, cz, r, 3i32, qrng_next_f32(mut rng) >= 0.5f32)
+    }
+    if mx == sx && mz == 0i32 {
+        if !is_city_raw(mut dc, reg, cx, cz) {
+            if can_end {
+                let ce: bool = is_city_raw(mut dc, reg, cx + sx, cz - sz) || is_city_raw(mut dc, reg, cx + sx, cz + sz)
+                let cw: bool = is_city_raw(mut dc, reg, cx - sx, cz - sz) || is_city_raw(mut dc, reg, cx - sx, cz + sz)
+                if !ce && !cw { return rail_none() }
+                if !ce { return RailChunkInfo { kind: .RailsEndHere, dir: .West, level: rl, rails: 2i32, open_roof: false } }
+                if !cw { return RailChunkInfo { kind: .RailsEndHere, dir: .East, level: rl, rails: 2i32, open_roof: false } }
+            }
+            return RailChunkInfo { kind: .Horizontal, dir: .Bi, level: rl, rails: 2i32, open_roof: false }
+        }
+        return rail_station_type(mut dc, reg, cx, cz, r, 2i32, qrng_next_f32(mut rng) >= 0.5f32)
+    }
+    if mx == sx && mz == sz {
+        if !is_city_raw(mut dc, reg, cx, cz) {
+            if can_end {
+                let ce: bool = is_city_raw(mut dc, reg, cx + sx, cz)
+                let cw: bool = is_city_raw(mut dc, reg, cx - sx, cz)
+                if !ce && !cw { return rail_none() }
+                if !ce { return RailChunkInfo { kind: .RailsEndHere, dir: .West, level: rl, rails: 1i32, open_roof: false } }
+                if !cw { return RailChunkInfo { kind: .RailsEndHere, dir: .East, level: rl, rails: 1i32, open_roof: false } }
+            }
+            return RailChunkInfo { kind: .Horizontal, dir: .Bi, level: rl, rails: 1i32, open_roof: false }
+        }
+        return rail_station_type(mut dc, reg, cx, cz, r, 1i32, qrng_next_f32(mut rng) >= 0.5f32)
+    }
+    if mx == 0i32 && mz == 0i32 { return rail_none() }
+    if mz == 0i32 || mz == sz {
+        if (mx >= sx + hsx + 1i32 && mz != 0i32) || (mx >= hsx + 1i32 && mx < sx) {
+            let adj: RailChunkInfo = get_rail_info(mut dc, reg, cx + 1i32, cz)
+            let dir: RailDir = if adj.dir == .Bi || adj.kind == .RailsEndHere { .West } else { adj.dir }
+            return rail_test_adj(mut dc, reg, r, adj, dir, cx - 1i32, cz)
+        }
+        if (mx >= 1i32 && mx < hsx && mz != 0i32) || (mx > sx && mx < sx + hsx) {
+            let adj: RailChunkInfo = get_rail_info(mut dc, reg, cx - 1i32, cz)
+            let dir: RailDir = if adj.dir == .Bi || adj.kind == .RailsEndHere { .East } else { adj.dir }
+            return rail_test_adj(mut dc, reg, r, adj, dir, cx + 1i32, cz)
+        }
+        if mz == 0i32 && mx == hsx {
+            if can_end {
+                let cw: bool = is_city_raw(mut dc, reg, cx - hsx, cz - sz) || is_city_raw(mut dc, reg, cx - hsx, cz + sz)
+                let ce: bool = is_city_raw(mut dc, reg, cx + hsx, cz)
+                if !ce && !cw { return rail_none() }
+            }
+            return RailChunkInfo { kind: .DoubleBend, dir: .East, level: rl, rails: 1i32, open_roof: false }
+        }
+        if mz == 0i32 && mx == sx + hsx {
+            if can_end {
+                let ce: bool = is_city_raw(mut dc, reg, cx + hsx, cz - sz) || is_city_raw(mut dc, reg, cx + hsx, cz + sz)
+                let cw: bool = is_city_raw(mut dc, reg, cx - hsx, cz)
+                if !ce && !cw { return rail_none() }
+            }
+            return RailChunkInfo { kind: .DoubleBend, dir: .West, level: rl, rails: 1i32, open_roof: false }
+        }
+        if mz == sz && (mx == hsx || mx == sx + hsx) {
+            if can_end {
+                let ce: bool = is_city_raw(mut dc, reg, cx + hsx, cz)
+                let cw: bool = is_city_raw(mut dc, reg, cx - hsx, cz)
+                if !ce && !cw {
+                    let tn: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz - sz)
+                    let ts: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz + sz)
+                    if tn.kind == .None && ts.kind == .None { return rail_none() }
+                }
+            }
+            let dir: RailDir = if mx == hsx { .East } else { .West }
+            return RailChunkInfo { kind: .ThreeSplit, dir, level: rl, rails: 3i32, open_roof: false }
+        }
+        return rail_none()
+    }
+    if mx == hsx || mx == sx + hsx {
+        if can_end {
+            let rem: i32 = mz % sz
+            let tn: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz - rem)
+            let ts: RailChunkInfo = get_rail_info(mut dc, reg, cx, cz - rem + sz)
+            if tn.kind == .None || ts.kind == .None { return rail_none() }
+        }
+        let dir: RailDir = if mx == hsx { .East } else { .West }
+        return RailChunkInfo { kind: .Vertical, dir, level: rl, rails: 1i32, open_roof: false }
+    }
+    rail_none()
+}
+
+// --- DamageArea ---
+
+/// Computes all explosions and mini-explosions intersecting chunk `(cx, cz)`.
+pub fn compute_damage_area(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, outside: bool) -> DamageArea {
+    let list: Vec<Explosion> = Vec.new<Explosion>()
+    let ec: f32 = if outside { dc.outside_profile.explosion_chance } else { dc.profile.explosion_chance }
+    let mec: f32 = if outside { dc.outside_profile.mini_explosion_chance } else { dc.profile.mini_explosion_chance }
+    if ec <= 0.0f32 && mec <= 0.0f32 {
+        return DamageArea { cx, cz, explosions: move list }
+    }
+    let e_minr: i32 = if outside { dc.outside_profile.explosion_minradius } else { dc.profile.explosion_minradius }
+    let e_maxr: i32 = if outside { dc.outside_profile.explosion_maxradius } else { dc.profile.explosion_maxradius }
+    let e_minh: i32 = if outside { dc.outside_profile.explosion_minheight } else { dc.profile.explosion_minheight }
+    let e_maxh: i32 = if outside { dc.outside_profile.explosion_maxheight } else { dc.profile.explosion_maxheight }
+    let m_minr: i32 = if outside { dc.outside_profile.mini_explosion_minradius } else { dc.profile.mini_explosion_minradius }
+    let m_maxr: i32 = if outside { dc.outside_profile.mini_explosion_maxradius } else { dc.profile.mini_explosion_maxradius }
+    let m_minh: i32 = if outside { dc.outside_profile.mini_explosion_minheight } else { dc.profile.mini_explosion_minheight }
+    let m_maxh: i32 = if outside { dc.outside_profile.mini_explosion_maxheight } else { dc.profile.mini_explosion_maxheight }
+    let cities_only: bool = if outside { dc.outside_profile.explosions_in_cities_only } else { dc.profile.explosions_in_cities_only }
+    let offset: i32 = min_i32(8i32, (max_i32(e_maxr, m_maxr) + 15i32) / 16i32)
+    let bx0: i32 = cx * 16i32
+    let bz0: i32 = cz * 16i32
+    let ix: i32 = cx - offset
+    while ix <= cx + offset {
+        let iz: i32 = cz - offset
+        while iz <= cz + offset {
+            if !cities_only || is_city_raw(mut dc, reg, ix, iz) {
+                if ec > 0.0f32 {
+                    let r: JavaRng = jrng_new(chunk_seed(dc.seed, ix, iz, 797003437u64, 295075153u64))
+                    if jrng_next_f32(mut r) < ec {
+                        let rad: i32 = e_minr + jrng_next_int(mut r, max_i32(1i32, e_maxr - e_minr))
+                        let ex: i32 = ix * 16i32 + jrng_next_int(mut r, 16i32)
+                        let cl: i32 = get_city_level(mut dc, reg, ix, iz)
+                        let ey: i32 = cl * FLOOR_HEIGHT + e_minh + jrng_next_int(mut r, max_i32(1i32, e_maxh - e_minh))
+                        let ez: i32 = iz * 16i32 + jrng_next_int(mut r, 16i32)
+                        if sq_dist_box_point(bx0, dc.min_y, bz0, bx0 + 15i32, dc.min_y + dc.height, bz0 + 15i32, ex, ey, ez) <= (rad * rad).to_f64() {
+                            list.push(Explosion { x: ex, y: ey, z: ez, radius: rad, sq_radius: rad * rad })
+                        }
+                    }
+                }
+                if mec > 0.0f32 {
+                    let r: JavaRng = jrng_new(chunk_seed(dc.seed, ix, iz, 573259391u64, 1400305337u64))
+                    if jrng_next_f32(mut r) < mec {
+                        let rad: i32 = m_minr + jrng_next_int(mut r, max_i32(1i32, m_maxr - m_minr))
+                        let ex: i32 = ix * 16i32 + jrng_next_int(mut r, 16i32)
+                        let cl: i32 = get_city_level(mut dc, reg, ix, iz)
+                        let ey: i32 = cl * FLOOR_HEIGHT + m_minh + jrng_next_int(mut r, max_i32(1i32, m_maxh - m_minh))
+                        let ez: i32 = iz * 16i32 + jrng_next_int(mut r, 16i32)
+                        if sq_dist_box_point(bx0, dc.min_y, bz0, bx0 + 15i32, dc.min_y + dc.height, bz0 + 15i32, ex, ey, ez) <= (rad * rad).to_f64() {
+                            list.push(Explosion { x: ex, y: ey, z: ez, radius: rad, sq_radius: rad * rad })
+                        }
+                    }
+                }
+            }
+            iz += 1i32
+        }
+        ix += 1i32
+    }
+    DamageArea { cx, cz, explosions: move list }
+}
+
+/// Returns `true` when any explosion in `da` intersects 16-block vertical section `sy` (`[sy*16, sy*16+15]`).
+@budget(max_heap_allocs: 0)
+pub fn da_has_section(da: DamageArea, sy: i32) -> bool {
+    let x0: i32 = da.cx * 16i32
+    let z0: i32 = da.cz * 16i32
+    let y0: i32 = sy * 16i32
+    let i: u64 = 0u64
+    while i < da.explosions.len() {
+        let e: Explosion = da.explosions[i]
+        if sq_dist_box_point(x0, y0, z0, x0 + 15i32, y0 + 15i32, z0 + 15i32, e.x, e.y, e.z) <= e.sq_radius.to_f64() {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Computes cumulative explosion damage at world `(wx, wy, wz)` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn da_damage_at(da: DamageArea, wx: i32, wy: i32, wz: i32) -> f32 {
+    let dmg: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < da.explosions.len() {
+        let e: Explosion = da.explosions[i]
+        let dx: f64 = (e.x - wx).to_f64() + 0.5f64
+        let dy: f64 = (e.y - wy).to_f64() + 0.5f64
+        let dz: f64 = (e.z - wz).to_f64() + 0.5f64
+        let sq: f64 = dx * dx + dy * dy + dz * dz
+        if sq < e.sq_radius.to_f64() && e.radius > 0i32 {
+            let d: f64 = std.f64.sqrt(sq)
+            let rf: f64 = e.radius.to_f64()
+            dmg += (3.0f64 * (rf - d) / rf).to_f32()
+        }
+        i += 1u64
+    }
+    dmg
+}
+
+/// Applies explosion damage to `sid` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn da_damage_block(st: StateTable, cp: CompiledPalette, sid: u32, y: i32, water_level: i32, liquid: u32, dmg0: f32, mut rng: JavaRng) -> u32 {
+    let fl: u16 = st_flags(st, sid)
+    if (fl & SF_NOT_BREAK) != 0u16 { return sid }
+    let dmg: f32 = if (fl & SF_EASY_BREAK) != 0u16 { dmg0 * 2.5f32 } else { dmg0 }
+    if jrng_next_f32(mut rng) <= dmg {
+        let rep: u32 = cp_damaged(cp, sid)
+        if dmg < 0.7f32 && rep != NONE_U32 && jrng_next_f32(mut rng) < 0.7f32 {
+            return rep
+        }
+        return if y <= water_level { liquid } else { st.air }
+    }
+    sid
+}

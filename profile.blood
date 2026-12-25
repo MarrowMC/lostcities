@@ -1,0 +1,3155 @@
+namespace lostcities
+
+// Complete LostCityProfile (all 163 upstream 26.4-13.0.1 configuration keys),
+// all 17 built-in profiles (15 public + 2 private), JSON serialization/parsing,
+// validated key-based editing for GuiLCConfig, and ModConfig (common/server/client).
+
+/// World landscape mode matching upstream `LandscapeType`.
+@derive(Copy, Eq)
+pub enum LandscapeType {
+    /// Standard overworld terrain with flattened city plateaus.
+    Default,
+    /// Floating islands with sculpted building undersides.
+    Floating,
+    /// Floating glass city spheres with optional monorails.
+    Space,
+    /// Underground cavern cities with lighting and low ground level.
+    Cavern,
+    /// Glass biosphere domes on an outer landscape.
+    Spheres,
+    /// Glass biosphere domes inside large caverns.
+    CavernSpheres,
+}
+
+/// Returns the canonical lowercase name of `LandscapeType`.
+pub fn landscape_name(t: LandscapeType) -> str {
+    match t {
+        .Default => "default",
+        .Floating => "floating",
+        .Space => "space",
+        .Cavern => "cavern",
+        .Spheres => "spheres",
+        .CavernSpheres => "cavernspheres",
+    }
+}
+
+/// Parses a `LandscapeType` name (case-insensitive).
+pub fn landscape_from_str(s: str) -> Option<LandscapeType> {
+    let k: str = ascii_lower(s.trim())
+    if k == "default" { .Some(.Default) }
+    else if k == "floating" { .Some(.Floating) }
+    else if k == "space" { .Some(.Space) }
+    else if k == "cavern" { .Some(.Cavern) }
+    else if k == "spheres" { .Some(.Spheres) }
+    else if k == "cavernspheres" { .Some(.CavernSpheres) }
+    else { .None }
+}
+
+/// Versioned street layout algorithm matching upstream `StreetGenerationMode`.
+@derive(Copy, Eq)
+pub enum StreetGenMode {
+    /// Original per-chunk random street/park layout.
+    Legacy,
+    /// Order-independent primary/secondary/tertiary road hierarchy.
+    HierarchicalGridV1,
+}
+
+/// Returns the canonical name of `StreetGenMode`.
+pub fn street_mode_name(m: StreetGenMode) -> str {
+    match m {
+        .Legacy => "LEGACY",
+        .HierarchicalGridV1 => "HIERARCHICAL_GRID_V1",
+    }
+}
+
+/// Parses a `StreetGenMode` name (case-insensitive).
+pub fn street_mode_from_str(s: str) -> Option<StreetGenMode> {
+    let k: str = ascii_upper(s.trim())
+    if k == "LEGACY" { .Some(.Legacy) }
+    else if k == "HIERARCHICAL_GRID_V1" { .Some(.HierarchicalGridV1) }
+    else { .None }
+}
+
+/// Versioned highway occupancy algorithm matching upstream `HighwayGenerationMode`.
+@derive(Copy, Eq)
+pub enum HighwayGenMode {
+    /// Original Perlin-noise X/Z highway grid.
+    Legacy,
+    /// Order-independent intercity hub-and-L-route network.
+    IntercityNetworkV1,
+}
+
+/// Returns the canonical name of `HighwayGenMode`.
+pub fn highway_mode_name(m: HighwayGenMode) -> str {
+    match m {
+        .Legacy => "LEGACY",
+        .IntercityNetworkV1 => "INTERCITY_NETWORK_V1",
+    }
+}
+
+/// Parses a `HighwayGenMode` name (case-insensitive).
+pub fn highway_mode_from_str(s: str) -> Option<HighwayGenMode> {
+    let k: str = ascii_upper(s.trim())
+    if k == "LEGACY" { .Some(.Legacy) }
+    else if k == "INTERCITY_NETWORK_V1" { .Some(.IntercityNetworkV1) }
+    else { .None }
+}
+
+/// Conflict policy when a `MultiBuilding` overlaps a planned street.
+@derive(Copy, Eq)
+pub enum MultiStreetConflict {
+    /// Any planned road blocks multibuilding placement.
+    BlockAll,
+    /// Only primary roads block multibuilding placement.
+    OverrideMinor,
+    /// Multibuildings override all planned roads.
+    OverrideAll,
+}
+
+/// Returns the canonical name of `MultiStreetConflict`.
+pub fn multi_conflict_name(c: MultiStreetConflict) -> str {
+    match c {
+        .BlockAll => "BLOCK_ALL",
+        .OverrideMinor => "OVERRIDE_MINOR",
+        .OverrideAll => "OVERRIDE_ALL",
+    }
+}
+
+/// Parses a `MultiStreetConflict` name (case-insensitive).
+pub fn multi_conflict_from_str(s: str) -> Option<MultiStreetConflict> {
+    let k: str = ascii_upper(s.trim())
+    if k == "BLOCK_ALL" { .Some(.BlockAll) }
+    else if k == "OVERRIDE_MINOR" { .Some(.OverrideMinor) }
+    else if k == "OVERRIDE_ALL" { .Some(.OverrideAll) }
+    else { .None }
+}
+
+/// Returns `true` when `road` blocks a multibuilding under policy `c`.
+@budget(max_heap_allocs: 0)
+pub fn multi_conflict_blocks(c: MultiStreetConflict, road: PlannedRoadType) -> bool {
+    match c {
+        .BlockAll => road != .None,
+        .OverrideMinor => road == .Primary,
+        .OverrideAll => false,
+    }
+}
+
+/// Total number of editable `LostCityProfile` configuration keys.
+pub const PROFILE_KEY_COUNT: u64 = 163u64
+
+/// Value kind tag for `ProfileKeyInfo`.
+pub const PK_BOOL: u8 = 0u8
+/// Integer profile key tag.
+pub const PK_INT: u8 = 1u8
+/// Float/double profile key tag.
+pub const PK_FLOAT: u8 = 2u8
+/// String / enum / comma-list profile key tag.
+pub const PK_STR: u8 = 3u8
+
+/// Metadata for one entry in the `GuiLCConfig` `All` page.
+pub struct ProfileKeyInfo {
+    /// Dotted `category.key` identifier.
+    pub key: str
+    /// Value kind (`PK_*`).
+    pub kind: u8
+    /// Numeric lower bound as text (empty for non-numeric).
+    pub min_txt: str
+    /// Numeric upper bound as text (empty for non-numeric).
+    pub max_txt: str
+}
+
+/// Complete Lost Cities world-generation profile (all 163 upstream keys).
+pub struct LostCityProfile {
+    /// Profile identifier (for example `"default"`, `"biosphere"`, `"customized"`).
+    pub name: str
+    /// Whether this profile appears in the public profile selector.
+    pub is_public: bool
+    /// Upstream config key `client.horizon`.
+    pub horizon: f32
+    /// Upstream config key `client.fogRed`.
+    pub fog_red: f32
+    /// Upstream config key `client.fogGreen`.
+    pub fog_green: f32
+    /// Upstream config key `client.fogBlue`.
+    pub fog_blue: f32
+    /// Upstream config key `client.fogDensity`.
+    pub fog_density: f32
+    /// Upstream config key `cityspheres.citySphereFactor`.
+    pub citysphere_factor: f32
+    /// Upstream config key `cityspheres.citySphereChance`.
+    pub citysphere_chance: f32
+    /// Upstream config key `cityspheres.citySphereClearAbove`.
+    pub citysphere_clearabove: i32
+    /// Upstream config key `cityspheres.citySphereClearAboveUntilAir`.
+    pub citysphere_clearabove_until_air: bool
+    /// Upstream config key `cityspheres.citySphereClearBelow`.
+    pub citysphere_clearbelow: i32
+    /// Upstream config key `cityspheres.citySphereClearBelowUntilAir`.
+    pub citysphere_clearbelow_until_air: bool
+    /// Upstream config key `cityspheres.sphereSurfaceVariation`.
+    pub citysphere_surface_variation: f32
+    /// Upstream config key `cityspheres.outsideSurfaceVariation`.
+    pub citysphere_outside_surface_variation: f32
+    /// Upstream config key `cityspheres.monorailChance`.
+    pub citysphere_monorail_chance: f32
+    /// Upstream config key `cityspheres.onlyPredefined`.
+    pub citysphere_only_predefined: bool
+    /// Upstream config key `cityspheres.outsideGroundLevel`.
+    pub citysphere_outside_groundlevel: i32
+    /// Upstream config key `cityspheres.outsideProfile`.
+    pub citysphere_outside_profile: str
+    /// Upstream config key `cityspheres.monorailOffset`.
+    pub citysphere_monorail_height_offset: i32
+    /// Upstream config key `cityspheres.grid32`.
+    pub citysphere_32grid: bool
+    /// Upstream config key `lostcity.description`.
+    pub description: str
+    /// Upstream config key `lostcity.extraDescription`.
+    pub extra_description: str
+    /// Upstream config key `lostcity.warning`.
+    pub warning: str
+    /// Upstream config key `lostcity.worldStyle`.
+    pub world_style: str
+    /// Upstream config key `lostcity.icon`.
+    pub icon_file: str
+    /// Upstream config key `lostcity.liquidBlock`.
+    pub liquid_block: str
+    /// Upstream config key `lostcity.baseBlock`.
+    pub base_block: str
+    /// Upstream config key `lostcity.spawnBiome`.
+    pub spawn_biome: str
+    /// Upstream config key `lostcity.spawnCity`.
+    pub spawn_city: str
+    /// Upstream config key `lostcity.spawnSphere`.
+    pub spawn_sphere: str
+    /// Upstream config key `lostcity.spawnNotInBuilding`.
+    pub spawn_not_in_building: bool
+    /// Upstream config key `lostcity.forceSpawnInBuilding`.
+    pub force_spawn_in_building: bool
+    /// Upstream config key `lostcity.forceSpawnBuildings`.
+    pub force_spawn_buildings: Vec<str>
+    /// Upstream config key `lostcity.forceSpawnParts`.
+    pub force_spawn_parts: Vec<str>
+    /// Upstream config key `lostcity.spawnCheckRadius`.
+    pub spawn_check_radius: i32
+    /// Upstream config key `lostcity.spawnRadiusIncrease`.
+    pub spawn_radius_increase: i32
+    /// Upstream config key `lostcity.spawnCheckAttempts`.
+    pub spawn_check_attempts: i32
+    /// Upstream config key `lostcity.scatteredChanceMultiplier`.
+    pub scattered_chance_multiplier: f32
+    /// Upstream config key `lostcity.terrainFixLowerMinOffset`.
+    pub terrain_fix_lower_min_offset: i32
+    /// Upstream config key `lostcity.terrainFixLowerMaxOffset`.
+    pub terrain_fix_lower_max_offset: i32
+    /// Upstream config key `lostcity.terrainFixUpperMinOffset`.
+    pub terrain_fix_upper_min_offset: i32
+    /// Upstream config key `lostcity.terrainFixUpperMaxOffset`.
+    pub terrain_fix_upper_max_offset: i32
+    /// Upstream config key `lostcity.vineChance`.
+    pub vine_chance: f32
+    /// Upstream config key `lostcity.randomLeafBlockChance`.
+    pub chance_of_random_leafblocks: f32
+    /// Upstream config key `lostcity.randomLeafBlockThickness`.
+    pub thickness_of_random_leafblocks: i32
+    /// Upstream config key `lostcity.avoidFoliage`.
+    pub avoid_foliage: bool
+    /// Upstream config key `lostcity.landscapeType`.
+    pub landscape_type: LandscapeType
+    /// Upstream config key `lostcity.rubbleLayer`.
+    pub rubblelayer: bool
+    /// Upstream config key `lostcity.rubbleDirtScale`.
+    pub rubble_dirt_scale: f32
+    /// Upstream config key `lostcity.rubbleLeaveScale`.
+    pub rubble_leave_scale: f32
+    /// Upstream config key `lostcity.ruinChance`.
+    pub ruin_chance: f32
+    /// Upstream config key `lostcity.ruinMinlevelPercent`.
+    pub ruin_minlevel_percent: f32
+    /// Upstream config key `lostcity.ruinMaxlevelPercent`.
+    pub ruin_maxlevel_percent: f32
+    /// Upstream config key `lostcity.groundLevel`.
+    pub groundlevel: i32
+    /// Upstream config key `lostcity.seaLevel`.
+    pub sealevel: i32
+    /// Upstream config key `lostcity.chestWithoutLootChance`.
+    pub chest_without_loot_chance: f32
+    /// Upstream config key `lostcity.buildingWithoutLootChance`.
+    pub building_without_loot_chance: f32
+    /// Upstream config key `lostcity.buildingChance`.
+    pub building_chance: f32
+    /// Upstream config key `lostcity.buildingMinFloors`.
+    pub building_minfloors: i32
+    /// Upstream config key `lostcity.buildingMaxFloors`.
+    pub building_maxfloors: i32
+    /// Upstream config key `lostcity.buildingMinFloorsChance`.
+    pub building_minfloors_chance: i32
+    /// Upstream config key `lostcity.buildingMaxFloorsChance`.
+    pub building_maxfloors_chance: i32
+    /// Upstream config key `lostcity.buildingMinCellars`.
+    pub building_mincellars: i32
+    /// Upstream config key `lostcity.buildingMaxCellars`.
+    pub building_maxcellars: i32
+    /// Upstream config key `lostcity.buildingDoorwayChance`.
+    pub building_doorwaychance: f32
+    /// Upstream config key `lostcity.buildingFrontChance`.
+    pub building_frontchance: f32
+    /// Upstream config key `lostcity.parkChance`.
+    pub park_chance: f32
+    /// Upstream config key `lostcity.openLotParkChance`.
+    pub open_lot_park_chance: f32
+    /// Upstream config key `lostcity.corridorChance`.
+    pub corridor_chance: f32
+    /// Upstream config key `lostcity.bridgeChance`.
+    pub bridge_chance: f32
+    /// Upstream config key `lostcity.plannedPrimaryBridgeChance`.
+    pub planned_primary_bridge_chance: f32
+    /// Upstream config key `lostcity.plannedPrimaryBridgeMaxLength`.
+    pub planned_primary_bridge_max_length: i32
+    /// Upstream config key `lostcity.bridgeSupports`.
+    pub bridge_supports: bool
+    /// Upstream config key `lostcity.parkElevation`.
+    pub park_elevation: bool
+    /// Upstream config key `lostcity.parkBorder`.
+    pub park_border: bool
+    /// Upstream config key `lostcity.parkStreetThreshold`.
+    pub park_street_threshold: i32
+    /// Upstream config key `lostcity.streetGenerationMode`.
+    pub street_generation_mode: StreetGenMode
+    /// Upstream config key `lostcity.primaryRoadSpacingX`.
+    pub primary_road_spacing_x: i32
+    /// Upstream config key `lostcity.primaryRoadSpacingZ`.
+    pub primary_road_spacing_z: i32
+    /// Upstream config key `lostcity.primaryRoadOptionalChance`.
+    pub primary_road_optional_chance: f32
+    /// Upstream config key `lostcity.primaryRoadForceEvery`.
+    pub primary_road_force_every: i32
+    /// Upstream config key `lostcity.secondaryRoadMinCountX`.
+    pub secondary_road_min_count_x: i32
+    /// Upstream config key `lostcity.secondaryRoadMaxCountX`.
+    pub secondary_road_max_count_x: i32
+    /// Upstream config key `lostcity.secondaryRoadMinCountZ`.
+    pub secondary_road_min_count_z: i32
+    /// Upstream config key `lostcity.secondaryRoadMaxCountZ`.
+    pub secondary_road_max_count_z: i32
+    /// Upstream config key `lostcity.minimumRoadSeparation`.
+    pub minimum_road_separation: i32
+    /// Upstream config key `lostcity.minimumRoadEdgeDistance`.
+    pub minimum_road_edge_distance: i32
+    /// Upstream config key `lostcity.tertiaryRoadChance`.
+    pub tertiary_road_chance: f32
+    /// Upstream config key `lostcity.tertiaryRoadMinLength`.
+    pub tertiary_road_min_length: i32
+    /// Upstream config key `lostcity.tertiaryRoadMaxLength`.
+    pub tertiary_road_max_length: i32
+    /// Upstream config key `lostcity.multiBuildingStreetConflict`.
+    pub multi_building_street_conflict: MultiStreetConflict
+    /// Upstream config key `lostcity.fountainChance`.
+    pub fountain_chance: f32
+    /// Upstream config key `lostcity.railwayDungeonChance`.
+    pub railway_dungeon_chance: f32
+    /// Upstream config key `lostcity.railwaysCanEnd`.
+    pub railways_can_end: bool
+    /// Upstream config key `lostcity.railwaysEnabled`.
+    pub railways_enabled: bool
+    /// Upstream config key `lostcity.railwayStationsEnabled`.
+    pub railway_stations_enabled: bool
+    /// Upstream config key `lostcity.railwaySurfaceStationsEnabled`.
+    pub railway_surface_stations_enabled: bool
+    /// Upstream config key `lostcity.railwayLevelOffset`.
+    pub railway_level_offset: i32
+    /// Upstream config key `lostcity.railwaySpacingNorthSouth`.
+    pub railway_spacing_north_south: i32
+    /// Upstream config key `lostcity.railwaySpacingEastWest`.
+    pub railway_spacing_east_west: i32
+    /// Upstream config key `lostcity.multiUseCorner`.
+    pub multi_use_corner: bool
+    /// Upstream config key `lostcity.useAvgHeightmap`.
+    pub use_avg_heightmap: bool
+    /// Upstream config key `lostcity.highwayRequiresTwoCities`.
+    pub highway_requires_two_cities: bool
+    /// Upstream config key `lostcity.highwayLevelFromCities`.
+    pub highway_level_from_cities_mode: i32
+    /// Upstream config key `lostcity.highwayDistanceMask`.
+    pub highway_distance_mask: i32
+    /// Upstream config key `lostcity.highwayMainPerlinScale`.
+    pub highway_mainperlin_scale: f32
+    /// Upstream config key `lostcity.highwaySecondaryPerlinScale`.
+    pub highway_secondaryperlin_scale: f32
+    /// Upstream config key `lostcity.highwayPerlinFactor`.
+    pub highway_perlin_factor: f32
+    /// Upstream config key `lostcity.highwaySupports`.
+    pub highway_supports: bool
+    /// Upstream config key `lostcity.highwayGenerationMode`.
+    pub highway_generation_mode: HighwayGenMode
+    /// Upstream config key `lostcity.highwayPlanningCellSize`.
+    pub highway_planning_cell_size: i32
+    /// Upstream config key `lostcity.highwayHubSampleSpacing`.
+    pub highway_hub_sample_spacing: i32
+    /// Upstream config key `lostcity.highwayHubMinimumPotential`.
+    pub highway_hub_minimum_potential: f32
+    /// Upstream config key `lostcity.highwayHubSearchRadiusCells`.
+    pub highway_hub_search_radius_cells: i32
+    /// Upstream config key `lostcity.highwayMinimumHubDistance`.
+    pub highway_minimum_hub_distance: i32
+    /// Upstream config key `lostcity.highwayMaximumHubDistance`.
+    pub highway_maximum_hub_distance: i32
+    /// Upstream config key `lostcity.highwayMaximumConnectionsPerHub`.
+    pub highway_maximum_connections_per_hub: i32
+    /// Upstream config key `lostcity.highwayMinimumRouteLength`.
+    pub highway_minimum_route_length: i32
+    /// Upstream config key `lostcity.highwayRouteCityPenalty`.
+    pub highway_route_city_penalty: f32
+    /// Upstream config key `lostcity.highwayNetworkLevel`.
+    pub highway_network_level: i32
+    /// Upstream config key `lostcity.bedrockLayer`.
+    pub bedrock_layer: i32
+    /// Upstream config key `lostcity.editMode`.
+    pub editmode: bool
+    /// Upstream config key `lostcity.generateNether`.
+    pub generate_nether: bool
+    /// Upstream config key `lostcity.generateSpawners`.
+    pub generate_spawners: bool
+    /// Upstream config key `lostcity.generateLoot`.
+    pub generate_loot: bool
+    /// Upstream config key `lostcity.generateLighting`.
+    pub generate_lighting: bool
+    /// Upstream config key `lostcity.avoidWater`.
+    pub avoid_water: bool
+    /// Upstream config key `cities.cityChance`.
+    pub city_chance: f64
+    /// Upstream config key `cities.citySpawnDistance1`.
+    pub city_spawn_distance1: i32
+    /// Upstream config key `cities.citySpawnDistance2`.
+    pub city_spawn_distance2: i32
+    /// Upstream config key `cities.citySpawnMultiplier1`.
+    pub city_spawn_multiplier1: f64
+    /// Upstream config key `cities.citySpawnMultiplier2`.
+    pub city_spawn_multiplier2: f64
+    /// Upstream config key `cities.cityMinRadius`.
+    pub city_minradius: i32
+    /// Upstream config key `cities.cityMaxRadius`.
+    pub city_maxradius: i32
+    /// Upstream config key `cities.cityPerlinScale`.
+    pub city_perlin_scale: f64
+    /// Upstream config key `cities.cityPerlinOffset`.
+    pub city_perlin_offset: f64
+    /// Upstream config key `cities.cityPerlinInnerScale`.
+    pub city_perlin_innerscale: f64
+    /// Upstream config key `cities.cityThreshold`.
+    pub city_threshold: f32
+    /// Upstream config key `cities.cityStyleThreshold`.
+    pub city_style_threshold: f32
+    /// Upstream config key `cities.cityStyleAlternative`.
+    pub city_style_alternative: str
+    /// Upstream config key `cities.cityAvoidVoid`.
+    pub city_avoid_void: bool
+    /// Upstream config key `cities.cityLevel0Height`.
+    pub city_level0_height: i32
+    /// Upstream config key `cities.cityLevel1Height`.
+    pub city_level1_height: i32
+    /// Upstream config key `cities.cityLevel2Height`.
+    pub city_level2_height: i32
+    /// Upstream config key `cities.cityLevel3Height`.
+    pub city_level3_height: i32
+    /// Upstream config key `cities.cityLevel4Height`.
+    pub city_level4_height: i32
+    /// Upstream config key `cities.cityLevel5Height`.
+    pub city_level5_height: i32
+    /// Upstream config key `cities.cityLevel6Height`.
+    pub city_level6_height: i32
+    /// Upstream config key `cities.cityLevel7Height`.
+    pub city_level7_height: i32
+    /// Upstream config key `cities.cityMinHeight`.
+    pub city_minheight: i32
+    /// Upstream config key `cities.cityMaxHeight`.
+    pub city_maxheight: i32
+    /// Upstream config key `cities.oceanCorrectionBorder`.
+    pub ocean_correction_border: i32
+    /// Upstream config key `explosions.debrisToNearbyChunkFactor`.
+    pub debris_to_nearbychunk_factor: i32
+    /// Upstream config key `explosions.explosionChance`.
+    pub explosion_chance: f32
+    /// Upstream config key `explosions.explosionMinRadius`.
+    pub explosion_minradius: i32
+    /// Upstream config key `explosions.explosionMaxRadius`.
+    pub explosion_maxradius: i32
+    /// Upstream config key `explosions.explosionMinHeight`.
+    pub explosion_minheight: i32
+    /// Upstream config key `explosions.explosionMaxHeight`.
+    pub explosion_maxheight: i32
+    /// Upstream config key `explosions.miniExplosionChance`.
+    pub mini_explosion_chance: f32
+    /// Upstream config key `explosions.miniExplosionMinRadius`.
+    pub mini_explosion_minradius: i32
+    /// Upstream config key `explosions.miniExplosionMaxRadius`.
+    pub mini_explosion_maxradius: i32
+    /// Upstream config key `explosions.miniExplosionMinHeight`.
+    pub mini_explosion_minheight: i32
+    /// Upstream config key `explosions.miniExplosionMaxHeight`.
+    pub mini_explosion_maxheight: i32
+    /// Upstream config key `explosions.explosionsInCitiesOnly`.
+    pub explosions_in_cities_only: bool
+}
+
+/// Creates a `LostCityProfile` with exact upstream `26.4-13.0.1` defaults.
+pub fn profile_default(name: str, is_public: bool) -> LostCityProfile {
+    LostCityProfile {
+        name: name.clone(),
+        is_public,
+        horizon: -1.0f32,
+        fog_red: -1.0f32,
+        fog_green: -1.0f32,
+        fog_blue: -1.0f32,
+        fog_density: -1.0f32,
+        citysphere_factor: 1.2f32,
+        citysphere_chance: 0.7f32,
+        citysphere_clearabove: 0i32,
+        citysphere_clearabove_until_air: false,
+        citysphere_clearbelow: 0i32,
+        citysphere_clearbelow_until_air: false,
+        citysphere_surface_variation: 1.0f32,
+        citysphere_outside_surface_variation: 1.0f32,
+        citysphere_monorail_chance: 0.8f32,
+        citysphere_only_predefined: false,
+        citysphere_outside_groundlevel: -1i32,
+        citysphere_outside_profile: "",
+        citysphere_monorail_height_offset: -2i32,
+        citysphere_32grid: false,
+        description: "Default generation, common cities, explosions",
+        extra_description: "",
+        warning: "",
+        world_style: "standard",
+        icon_file: "",
+        liquid_block: "minecraft:water",
+        base_block: "minecraft:stone",
+        spawn_biome: "",
+        spawn_city: "",
+        spawn_sphere: "",
+        spawn_not_in_building: false,
+        force_spawn_in_building: false,
+        force_spawn_buildings: Vec.new<str>(),
+        force_spawn_parts: Vec.new<str>(),
+        spawn_check_radius: 200i32,
+        spawn_radius_increase: 100i32,
+        spawn_check_attempts: 20000i32,
+        scattered_chance_multiplier: 1.0f32,
+        terrain_fix_lower_min_offset: -4i32,
+        terrain_fix_lower_max_offset: -3i32,
+        terrain_fix_upper_min_offset: -1i32,
+        terrain_fix_upper_max_offset: 1i32,
+        vine_chance: 0.009f32,
+        chance_of_random_leafblocks: 0.1f32,
+        thickness_of_random_leafblocks: 2i32,
+        avoid_foliage: false,
+        landscape_type: .Default,
+        rubblelayer: true,
+        rubble_dirt_scale: 3.0f32,
+        rubble_leave_scale: 6.0f32,
+        ruin_chance: 0.05f32,
+        ruin_minlevel_percent: 0.8f32,
+        ruin_maxlevel_percent: 1.0f32,
+        groundlevel: 71i32,
+        sealevel: -1i32,
+        chest_without_loot_chance: 0.2f32,
+        building_without_loot_chance: 0.2f32,
+        building_chance: 0.3f32,
+        building_minfloors: 0i32,
+        building_maxfloors: 8i32,
+        building_minfloors_chance: 4i32,
+        building_maxfloors_chance: 6i32,
+        building_mincellars: 0i32,
+        building_maxcellars: 3i32,
+        building_doorwaychance: 0.6f32,
+        building_frontchance: 0.2f32,
+        park_chance: 0.2f32,
+        open_lot_park_chance: 0.8f32,
+        corridor_chance: 0.7f32,
+        bridge_chance: 0.7f32,
+        planned_primary_bridge_chance: 1.0f32,
+        planned_primary_bridge_max_length: 12i32,
+        bridge_supports: true,
+        park_elevation: true,
+        park_border: true,
+        park_street_threshold: 3i32,
+        street_generation_mode: .HierarchicalGridV1,
+        primary_road_spacing_x: 8i32,
+        primary_road_spacing_z: 8i32,
+        primary_road_optional_chance: 0.45f32,
+        primary_road_force_every: 4i32,
+        secondary_road_min_count_x: 0i32,
+        secondary_road_max_count_x: 2i32,
+        secondary_road_min_count_z: 0i32,
+        secondary_road_max_count_z: 2i32,
+        minimum_road_separation: 4i32,
+        minimum_road_edge_distance: 3i32,
+        tertiary_road_chance: 0.40f32,
+        tertiary_road_min_length: 2i32,
+        tertiary_road_max_length: 5i32,
+        multi_building_street_conflict: .OverrideMinor,
+        fountain_chance: 0.05f32,
+        railway_dungeon_chance: 0.01f32,
+        railways_can_end: false,
+        railways_enabled: true,
+        railway_stations_enabled: true,
+        railway_surface_stations_enabled: true,
+        railway_level_offset: 0i32,
+        railway_spacing_north_south: 10i32,
+        railway_spacing_east_west: 10i32,
+        multi_use_corner: false,
+        use_avg_heightmap: false,
+        highway_requires_two_cities: true,
+        highway_level_from_cities_mode: 3i32,
+        highway_distance_mask: 7i32,
+        highway_mainperlin_scale: 50.0f32,
+        highway_secondaryperlin_scale: 10.0f32,
+        highway_perlin_factor: 2.0f32,
+        highway_supports: true,
+        highway_generation_mode: .IntercityNetworkV1,
+        highway_planning_cell_size: 128i32,
+        highway_hub_sample_spacing: 16i32,
+        highway_hub_minimum_potential: 0.20f32,
+        highway_hub_search_radius_cells: 2i32,
+        highway_minimum_hub_distance: 64i32,
+        highway_maximum_hub_distance: 320i32,
+        highway_maximum_connections_per_hub: 2i32,
+        highway_minimum_route_length: 40i32,
+        highway_route_city_penalty: 1.0f32,
+        highway_network_level: 0i32,
+        bedrock_layer: 1i32,
+        editmode: false,
+        generate_nether: false,
+        generate_spawners: true,
+        generate_loot: true,
+        generate_lighting: false,
+        avoid_water: false,
+        city_chance: 0.01f64,
+        city_spawn_distance1: 0i32,
+        city_spawn_distance2: 0i32,
+        city_spawn_multiplier1: 1.0f64,
+        city_spawn_multiplier2: 1.0f64,
+        city_minradius: 50i32,
+        city_maxradius: 128i32,
+        city_perlin_scale: 3.0f64,
+        city_perlin_offset: 0.1f64,
+        city_perlin_innerscale: 0.1f64,
+        city_threshold: 0.2f32,
+        city_style_threshold: -1.0f32,
+        city_style_alternative: "",
+        city_avoid_void: true,
+        city_level0_height: 75i32,
+        city_level1_height: 83i32,
+        city_level2_height: 91i32,
+        city_level3_height: 99i32,
+        city_level4_height: 107i32,
+        city_level5_height: 115i32,
+        city_level6_height: 123i32,
+        city_level7_height: 131i32,
+        city_minheight: 50i32,
+        city_maxheight: 150i32,
+        ocean_correction_border: 4i32,
+        debris_to_nearbychunk_factor: 200i32,
+        explosion_chance: 0.002f32,
+        explosion_minradius: 15i32,
+        explosion_maxradius: 35i32,
+        explosion_minheight: 75i32,
+        explosion_maxheight: 90i32,
+        mini_explosion_chance: 0.03f32,
+        mini_explosion_minradius: 5i32,
+        mini_explosion_maxradius: 12i32,
+        mini_explosion_minheight: 60i32,
+        mini_explosion_maxheight: 100i32,
+        explosions_in_cities_only: true,
+    }
+}
+
+priv fn clone_str_vec(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a deep clone of `p`.
+pub fn profile_clone(p: LostCityProfile) -> LostCityProfile {
+    LostCityProfile {
+        name: p.name.clone(),
+        is_public: p.is_public,
+        horizon: p.horizon,
+        fog_red: p.fog_red,
+        fog_green: p.fog_green,
+        fog_blue: p.fog_blue,
+        fog_density: p.fog_density,
+        citysphere_factor: p.citysphere_factor,
+        citysphere_chance: p.citysphere_chance,
+        citysphere_clearabove: p.citysphere_clearabove,
+        citysphere_clearabove_until_air: p.citysphere_clearabove_until_air,
+        citysphere_clearbelow: p.citysphere_clearbelow,
+        citysphere_clearbelow_until_air: p.citysphere_clearbelow_until_air,
+        citysphere_surface_variation: p.citysphere_surface_variation,
+        citysphere_outside_surface_variation: p.citysphere_outside_surface_variation,
+        citysphere_monorail_chance: p.citysphere_monorail_chance,
+        citysphere_only_predefined: p.citysphere_only_predefined,
+        citysphere_outside_groundlevel: p.citysphere_outside_groundlevel,
+        citysphere_outside_profile: p.citysphere_outside_profile.clone(),
+        citysphere_monorail_height_offset: p.citysphere_monorail_height_offset,
+        citysphere_32grid: p.citysphere_32grid,
+        description: p.description.clone(),
+        extra_description: p.extra_description.clone(),
+        warning: p.warning.clone(),
+        world_style: p.world_style.clone(),
+        icon_file: p.icon_file.clone(),
+        liquid_block: p.liquid_block.clone(),
+        base_block: p.base_block.clone(),
+        spawn_biome: p.spawn_biome.clone(),
+        spawn_city: p.spawn_city.clone(),
+        spawn_sphere: p.spawn_sphere.clone(),
+        spawn_not_in_building: p.spawn_not_in_building,
+        force_spawn_in_building: p.force_spawn_in_building,
+        force_spawn_buildings: clone_str_vec(p.force_spawn_buildings),
+        force_spawn_parts: clone_str_vec(p.force_spawn_parts),
+        spawn_check_radius: p.spawn_check_radius,
+        spawn_radius_increase: p.spawn_radius_increase,
+        spawn_check_attempts: p.spawn_check_attempts,
+        scattered_chance_multiplier: p.scattered_chance_multiplier,
+        terrain_fix_lower_min_offset: p.terrain_fix_lower_min_offset,
+        terrain_fix_lower_max_offset: p.terrain_fix_lower_max_offset,
+        terrain_fix_upper_min_offset: p.terrain_fix_upper_min_offset,
+        terrain_fix_upper_max_offset: p.terrain_fix_upper_max_offset,
+        vine_chance: p.vine_chance,
+        chance_of_random_leafblocks: p.chance_of_random_leafblocks,
+        thickness_of_random_leafblocks: p.thickness_of_random_leafblocks,
+        avoid_foliage: p.avoid_foliage,
+        landscape_type: p.landscape_type,
+        rubblelayer: p.rubblelayer,
+        rubble_dirt_scale: p.rubble_dirt_scale,
+        rubble_leave_scale: p.rubble_leave_scale,
+        ruin_chance: p.ruin_chance,
+        ruin_minlevel_percent: p.ruin_minlevel_percent,
+        ruin_maxlevel_percent: p.ruin_maxlevel_percent,
+        groundlevel: p.groundlevel,
+        sealevel: p.sealevel,
+        chest_without_loot_chance: p.chest_without_loot_chance,
+        building_without_loot_chance: p.building_without_loot_chance,
+        building_chance: p.building_chance,
+        building_minfloors: p.building_minfloors,
+        building_maxfloors: p.building_maxfloors,
+        building_minfloors_chance: p.building_minfloors_chance,
+        building_maxfloors_chance: p.building_maxfloors_chance,
+        building_mincellars: p.building_mincellars,
+        building_maxcellars: p.building_maxcellars,
+        building_doorwaychance: p.building_doorwaychance,
+        building_frontchance: p.building_frontchance,
+        park_chance: p.park_chance,
+        open_lot_park_chance: p.open_lot_park_chance,
+        corridor_chance: p.corridor_chance,
+        bridge_chance: p.bridge_chance,
+        planned_primary_bridge_chance: p.planned_primary_bridge_chance,
+        planned_primary_bridge_max_length: p.planned_primary_bridge_max_length,
+        bridge_supports: p.bridge_supports,
+        park_elevation: p.park_elevation,
+        park_border: p.park_border,
+        park_street_threshold: p.park_street_threshold,
+        street_generation_mode: p.street_generation_mode,
+        primary_road_spacing_x: p.primary_road_spacing_x,
+        primary_road_spacing_z: p.primary_road_spacing_z,
+        primary_road_optional_chance: p.primary_road_optional_chance,
+        primary_road_force_every: p.primary_road_force_every,
+        secondary_road_min_count_x: p.secondary_road_min_count_x,
+        secondary_road_max_count_x: p.secondary_road_max_count_x,
+        secondary_road_min_count_z: p.secondary_road_min_count_z,
+        secondary_road_max_count_z: p.secondary_road_max_count_z,
+        minimum_road_separation: p.minimum_road_separation,
+        minimum_road_edge_distance: p.minimum_road_edge_distance,
+        tertiary_road_chance: p.tertiary_road_chance,
+        tertiary_road_min_length: p.tertiary_road_min_length,
+        tertiary_road_max_length: p.tertiary_road_max_length,
+        multi_building_street_conflict: p.multi_building_street_conflict,
+        fountain_chance: p.fountain_chance,
+        railway_dungeon_chance: p.railway_dungeon_chance,
+        railways_can_end: p.railways_can_end,
+        railways_enabled: p.railways_enabled,
+        railway_stations_enabled: p.railway_stations_enabled,
+        railway_surface_stations_enabled: p.railway_surface_stations_enabled,
+        railway_level_offset: p.railway_level_offset,
+        railway_spacing_north_south: p.railway_spacing_north_south,
+        railway_spacing_east_west: p.railway_spacing_east_west,
+        multi_use_corner: p.multi_use_corner,
+        use_avg_heightmap: p.use_avg_heightmap,
+        highway_requires_two_cities: p.highway_requires_two_cities,
+        highway_level_from_cities_mode: p.highway_level_from_cities_mode,
+        highway_distance_mask: p.highway_distance_mask,
+        highway_mainperlin_scale: p.highway_mainperlin_scale,
+        highway_secondaryperlin_scale: p.highway_secondaryperlin_scale,
+        highway_perlin_factor: p.highway_perlin_factor,
+        highway_supports: p.highway_supports,
+        highway_generation_mode: p.highway_generation_mode,
+        highway_planning_cell_size: p.highway_planning_cell_size,
+        highway_hub_sample_spacing: p.highway_hub_sample_spacing,
+        highway_hub_minimum_potential: p.highway_hub_minimum_potential,
+        highway_hub_search_radius_cells: p.highway_hub_search_radius_cells,
+        highway_minimum_hub_distance: p.highway_minimum_hub_distance,
+        highway_maximum_hub_distance: p.highway_maximum_hub_distance,
+        highway_maximum_connections_per_hub: p.highway_maximum_connections_per_hub,
+        highway_minimum_route_length: p.highway_minimum_route_length,
+        highway_route_city_penalty: p.highway_route_city_penalty,
+        highway_network_level: p.highway_network_level,
+        bedrock_layer: p.bedrock_layer,
+        editmode: p.editmode,
+        generate_nether: p.generate_nether,
+        generate_spawners: p.generate_spawners,
+        generate_loot: p.generate_loot,
+        generate_lighting: p.generate_lighting,
+        avoid_water: p.avoid_water,
+        city_chance: p.city_chance,
+        city_spawn_distance1: p.city_spawn_distance1,
+        city_spawn_distance2: p.city_spawn_distance2,
+        city_spawn_multiplier1: p.city_spawn_multiplier1,
+        city_spawn_multiplier2: p.city_spawn_multiplier2,
+        city_minradius: p.city_minradius,
+        city_maxradius: p.city_maxradius,
+        city_perlin_scale: p.city_perlin_scale,
+        city_perlin_offset: p.city_perlin_offset,
+        city_perlin_innerscale: p.city_perlin_innerscale,
+        city_threshold: p.city_threshold,
+        city_style_threshold: p.city_style_threshold,
+        city_style_alternative: p.city_style_alternative.clone(),
+        city_avoid_void: p.city_avoid_void,
+        city_level0_height: p.city_level0_height,
+        city_level1_height: p.city_level1_height,
+        city_level2_height: p.city_level2_height,
+        city_level3_height: p.city_level3_height,
+        city_level4_height: p.city_level4_height,
+        city_level5_height: p.city_level5_height,
+        city_level6_height: p.city_level6_height,
+        city_level7_height: p.city_level7_height,
+        city_minheight: p.city_minheight,
+        city_maxheight: p.city_maxheight,
+        ocean_correction_border: p.ocean_correction_border,
+        debris_to_nearbychunk_factor: p.debris_to_nearbychunk_factor,
+        explosion_chance: p.explosion_chance,
+        explosion_minradius: p.explosion_minradius,
+        explosion_maxradius: p.explosion_maxradius,
+        explosion_minheight: p.explosion_minheight,
+        explosion_maxheight: p.explosion_maxheight,
+        mini_explosion_chance: p.mini_explosion_chance,
+        mini_explosion_minradius: p.mini_explosion_minradius,
+        mini_explosion_maxradius: p.mini_explosion_maxradius,
+        mini_explosion_minheight: p.mini_explosion_minheight,
+        mini_explosion_maxheight: p.mini_explosion_maxheight,
+        explosions_in_cities_only: p.explosions_in_cities_only,
+    }
+}
+
+/// Returns `true` for `LandscapeType.Default`.
+@budget(max_heap_allocs: 0)
+pub fn profile_is_default(p: LostCityProfile) -> bool { p.landscape_type == .Default }
+
+/// Returns `true` for `LandscapeType.Floating`.
+@budget(max_heap_allocs: 0)
+pub fn profile_is_floating(p: LostCityProfile) -> bool { p.landscape_type == .Floating }
+
+/// Returns `true` for `LandscapeType.Space`.
+@budget(max_heap_allocs: 0)
+pub fn profile_is_space(p: LostCityProfile) -> bool { p.landscape_type == .Space }
+
+/// Returns `true` for `Cavern` or `CavernSpheres`.
+@budget(max_heap_allocs: 0)
+pub fn profile_is_cavern(p: LostCityProfile) -> bool { p.landscape_type == .Cavern || p.landscape_type == .CavernSpheres }
+
+/// Returns `true` for `LandscapeType.Spheres` (surface biospheres).
+@budget(max_heap_allocs: 0)
+pub fn profile_is_void_spheres(p: LostCityProfile) -> bool { p.landscape_type == .Spheres }
+
+/// Returns `true` for `Spheres` or `CavernSpheres`.
+@budget(max_heap_allocs: 0)
+pub fn profile_is_spheres(p: LostCityProfile) -> bool { p.landscape_type == .Spheres || p.landscape_type == .CavernSpheres }
+
+/// Returns the effective base block ID (default `"minecraft:stone"`).
+pub fn profile_base_block(p: LostCityProfile) -> str {
+    if p.base_block.is_empty() { "minecraft:stone" } else { p.base_block.clone() }
+}
+
+/// Returns the effective liquid block ID (default `"minecraft:water"`).
+pub fn profile_liquid_block(p: LostCityProfile) -> str {
+    if p.liquid_block.is_empty() { "minecraft:water" } else { p.liquid_block.clone() }
+}
+
+/// Validates cross-field invariants on `p`, returning an empty string when valid.
+pub fn profile_validate(p: LostCityProfile) -> str {
+    if p.highway_hub_sample_spacing > p.highway_planning_cell_size {
+        return "highwayHubSampleSpacing cannot exceed highwayPlanningCellSize"
+    }
+    if p.highway_minimum_hub_distance > p.highway_maximum_hub_distance {
+        return "highwayMinimumHubDistance cannot exceed highwayMaximumHubDistance"
+    }
+    if p.secondary_road_min_count_x > p.secondary_road_max_count_x {
+        return "secondaryRoadMinCountX cannot exceed secondaryRoadMaxCountX"
+    }
+    if p.secondary_road_min_count_z > p.secondary_road_max_count_z {
+        return "secondaryRoadMinCountZ cannot exceed secondaryRoadMaxCountZ"
+    }
+    if p.tertiary_road_min_length > p.tertiary_road_max_length {
+        return "tertiaryRoadMinLength cannot exceed tertiaryRoadMaxLength"
+    }
+    if p.railway_spacing_east_west < MIN_RAILWAY_SPACING || p.railway_spacing_east_west > MAX_RAILWAY_SPACING {
+        return "railwaySpacingEastWest must be between 4 and 128"
+    }
+    if p.railway_spacing_north_south < MIN_RAILWAY_SPACING || p.railway_spacing_north_south > MAX_RAILWAY_SPACING {
+        return "railwaySpacingNorthSouth must be between 4 and 128"
+    }
+    if p.city_minradius > p.city_maxradius {
+        return "cityMinRadius cannot exceed cityMaxRadius"
+    }
+    if p.building_minfloors > p.building_maxfloors {
+        return "buildingMinFloors cannot exceed buildingMaxFloors"
+    }
+    if p.building_mincellars > p.building_maxcellars {
+        return "buildingMinCellars cannot exceed buildingMaxCellars"
+    }
+    if p.explosion_minradius > p.explosion_maxradius {
+        return "explosionMinRadius cannot exceed explosionMaxRadius"
+    }
+    if p.explosion_minheight > p.explosion_maxheight {
+        return "explosionMinHeight cannot exceed explosionMaxHeight"
+    }
+    if p.mini_explosion_minradius > p.mini_explosion_maxradius {
+        return "miniExplosionMinRadius cannot exceed miniExplosionMaxRadius"
+    }
+    if p.mini_explosion_minheight > p.mini_explosion_maxheight {
+        return "miniExplosionMinHeight cannot exceed miniExplosionMaxHeight"
+    }
+    if p.ruin_minlevel_percent > p.ruin_maxlevel_percent {
+        return "ruinMinlevelPercent cannot exceed ruinMaxlevelPercent"
+    }
+    if p.terrain_fix_lower_min_offset > p.terrain_fix_lower_max_offset {
+        return "terrainFixLowerMinOffset cannot exceed terrainFixLowerMaxOffset"
+    }
+    if p.terrain_fix_upper_min_offset > p.terrain_fix_upper_max_offset {
+        return "terrainFixUpperMinOffset cannot exceed terrainFixUpperMaxOffset"
+    }
+    ""
+}
+
+priv fn join_csv(v: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < v.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t: str = s.trim()
+    if t.is_empty() { return out }
+    let parts: Vec<str> = t.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let item: str = parts[i].trim()
+        if !item.is_empty() { out.push(move item) }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns metadata for profile key index `idx` (`0..PROFILE_KEY_COUNT`).
+pub fn profile_key_info(idx: u64) -> ProfileKeyInfo {
+    match idx {
+        0u64 => ProfileKeyInfo { key: "client.horizon", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "256.0" },
+        1u64 => ProfileKeyInfo { key: "client.fogRed", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "1.0" },
+        2u64 => ProfileKeyInfo { key: "client.fogGreen", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "1.0" },
+        3u64 => ProfileKeyInfo { key: "client.fogBlue", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "1.0" },
+        4u64 => ProfileKeyInfo { key: "client.fogDensity", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "1.0" },
+        5u64 => ProfileKeyInfo { key: "cityspheres.citySphereFactor", kind: PK_FLOAT, min_txt: "0.1", max_txt: "10.0" },
+        6u64 => ProfileKeyInfo { key: "cityspheres.citySphereChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        7u64 => ProfileKeyInfo { key: "cityspheres.citySphereClearAbove", kind: PK_INT, min_txt: "0", max_txt: "1024" },
+        8u64 => ProfileKeyInfo { key: "cityspheres.citySphereClearAboveUntilAir", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        9u64 => ProfileKeyInfo { key: "cityspheres.citySphereClearBelow", kind: PK_INT, min_txt: "0", max_txt: "1024" },
+        10u64 => ProfileKeyInfo { key: "cityspheres.citySphereClearBelowUntilAir", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        11u64 => ProfileKeyInfo { key: "cityspheres.sphereSurfaceVariation", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        12u64 => ProfileKeyInfo { key: "cityspheres.outsideSurfaceVariation", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        13u64 => ProfileKeyInfo { key: "cityspheres.monorailChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        14u64 => ProfileKeyInfo { key: "cityspheres.onlyPredefined", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        15u64 => ProfileKeyInfo { key: "cityspheres.outsideGroundLevel", kind: PK_INT, min_txt: "-1", max_txt: "256" },
+        16u64 => ProfileKeyInfo { key: "cityspheres.outsideProfile", kind: PK_STR, min_txt: "", max_txt: "" },
+        17u64 => ProfileKeyInfo { key: "cityspheres.monorailOffset", kind: PK_INT, min_txt: "-100", max_txt: "100" },
+        18u64 => ProfileKeyInfo { key: "cityspheres.grid32", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        19u64 => ProfileKeyInfo { key: "lostcity.description", kind: PK_STR, min_txt: "", max_txt: "" },
+        20u64 => ProfileKeyInfo { key: "lostcity.extraDescription", kind: PK_STR, min_txt: "", max_txt: "" },
+        21u64 => ProfileKeyInfo { key: "lostcity.warning", kind: PK_STR, min_txt: "", max_txt: "" },
+        22u64 => ProfileKeyInfo { key: "lostcity.worldStyle", kind: PK_STR, min_txt: "", max_txt: "" },
+        23u64 => ProfileKeyInfo { key: "lostcity.icon", kind: PK_STR, min_txt: "", max_txt: "" },
+        24u64 => ProfileKeyInfo { key: "lostcity.liquidBlock", kind: PK_STR, min_txt: "", max_txt: "" },
+        25u64 => ProfileKeyInfo { key: "lostcity.baseBlock", kind: PK_STR, min_txt: "", max_txt: "" },
+        26u64 => ProfileKeyInfo { key: "lostcity.spawnBiome", kind: PK_STR, min_txt: "", max_txt: "" },
+        27u64 => ProfileKeyInfo { key: "lostcity.spawnCity", kind: PK_STR, min_txt: "", max_txt: "" },
+        28u64 => ProfileKeyInfo { key: "lostcity.spawnSphere", kind: PK_STR, min_txt: "", max_txt: "" },
+        29u64 => ProfileKeyInfo { key: "lostcity.spawnNotInBuilding", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        30u64 => ProfileKeyInfo { key: "lostcity.forceSpawnInBuilding", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        31u64 => ProfileKeyInfo { key: "lostcity.forceSpawnBuildings", kind: PK_STR, min_txt: "", max_txt: "" },
+        32u64 => ProfileKeyInfo { key: "lostcity.forceSpawnParts", kind: PK_STR, min_txt: "", max_txt: "" },
+        33u64 => ProfileKeyInfo { key: "lostcity.spawnCheckRadius", kind: PK_INT, min_txt: "1", max_txt: "100000" },
+        34u64 => ProfileKeyInfo { key: "lostcity.spawnRadiusIncrease", kind: PK_INT, min_txt: "1", max_txt: "100000" },
+        35u64 => ProfileKeyInfo { key: "lostcity.spawnCheckAttempts", kind: PK_INT, min_txt: "1", max_txt: "1000000" },
+        36u64 => ProfileKeyInfo { key: "lostcity.scatteredChanceMultiplier", kind: PK_FLOAT, min_txt: "0.0", max_txt: "100.0" },
+        37u64 => ProfileKeyInfo { key: "lostcity.terrainFixLowerMinOffset", kind: PK_INT, min_txt: "-40", max_txt: "40" },
+        38u64 => ProfileKeyInfo { key: "lostcity.terrainFixLowerMaxOffset", kind: PK_INT, min_txt: "-40", max_txt: "40" },
+        39u64 => ProfileKeyInfo { key: "lostcity.terrainFixUpperMinOffset", kind: PK_INT, min_txt: "-40", max_txt: "40" },
+        40u64 => ProfileKeyInfo { key: "lostcity.terrainFixUpperMaxOffset", kind: PK_INT, min_txt: "-40", max_txt: "40" },
+        41u64 => ProfileKeyInfo { key: "lostcity.vineChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        42u64 => ProfileKeyInfo { key: "lostcity.randomLeafBlockChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        43u64 => ProfileKeyInfo { key: "lostcity.randomLeafBlockThickness", kind: PK_INT, min_txt: "1", max_txt: "8" },
+        44u64 => ProfileKeyInfo { key: "lostcity.avoidFoliage", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        45u64 => ProfileKeyInfo { key: "lostcity.landscapeType", kind: PK_STR, min_txt: "", max_txt: "" },
+        46u64 => ProfileKeyInfo { key: "lostcity.rubbleLayer", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        47u64 => ProfileKeyInfo { key: "lostcity.rubbleDirtScale", kind: PK_FLOAT, min_txt: "0.0", max_txt: "100.0" },
+        48u64 => ProfileKeyInfo { key: "lostcity.rubbleLeaveScale", kind: PK_FLOAT, min_txt: "0.0", max_txt: "100.0" },
+        49u64 => ProfileKeyInfo { key: "lostcity.ruinChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        50u64 => ProfileKeyInfo { key: "lostcity.ruinMinlevelPercent", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        51u64 => ProfileKeyInfo { key: "lostcity.ruinMaxlevelPercent", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        52u64 => ProfileKeyInfo { key: "lostcity.groundLevel", kind: PK_INT, min_txt: "2", max_txt: "256" },
+        53u64 => ProfileKeyInfo { key: "lostcity.seaLevel", kind: PK_INT, min_txt: "-1", max_txt: "256" },
+        54u64 => ProfileKeyInfo { key: "lostcity.chestWithoutLootChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        55u64 => ProfileKeyInfo { key: "lostcity.buildingWithoutLootChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        56u64 => ProfileKeyInfo { key: "lostcity.buildingChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        57u64 => ProfileKeyInfo { key: "lostcity.buildingMinFloors", kind: PK_INT, min_txt: "0", max_txt: "60" },
+        58u64 => ProfileKeyInfo { key: "lostcity.buildingMaxFloors", kind: PK_INT, min_txt: "0", max_txt: "60" },
+        59u64 => ProfileKeyInfo { key: "lostcity.buildingMinFloorsChance", kind: PK_INT, min_txt: "1", max_txt: "60" },
+        60u64 => ProfileKeyInfo { key: "lostcity.buildingMaxFloorsChance", kind: PK_INT, min_txt: "1", max_txt: "60" },
+        61u64 => ProfileKeyInfo { key: "lostcity.buildingMinCellars", kind: PK_INT, min_txt: "0", max_txt: "20" },
+        62u64 => ProfileKeyInfo { key: "lostcity.buildingMaxCellars", kind: PK_INT, min_txt: "0", max_txt: "20" },
+        63u64 => ProfileKeyInfo { key: "lostcity.buildingDoorwayChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        64u64 => ProfileKeyInfo { key: "lostcity.buildingFrontChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        65u64 => ProfileKeyInfo { key: "lostcity.parkChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        66u64 => ProfileKeyInfo { key: "lostcity.openLotParkChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        67u64 => ProfileKeyInfo { key: "lostcity.corridorChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        68u64 => ProfileKeyInfo { key: "lostcity.bridgeChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        69u64 => ProfileKeyInfo { key: "lostcity.plannedPrimaryBridgeChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        70u64 => ProfileKeyInfo { key: "lostcity.plannedPrimaryBridgeMaxLength", kind: PK_INT, min_txt: "1", max_txt: "64" },
+        71u64 => ProfileKeyInfo { key: "lostcity.bridgeSupports", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        72u64 => ProfileKeyInfo { key: "lostcity.parkElevation", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        73u64 => ProfileKeyInfo { key: "lostcity.parkBorder", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        74u64 => ProfileKeyInfo { key: "lostcity.parkStreetThreshold", kind: PK_INT, min_txt: "0", max_txt: "8" },
+        75u64 => ProfileKeyInfo { key: "lostcity.streetGenerationMode", kind: PK_STR, min_txt: "", max_txt: "" },
+        76u64 => ProfileKeyInfo { key: "lostcity.primaryRoadSpacingX", kind: PK_INT, min_txt: "8", max_txt: "128" },
+        77u64 => ProfileKeyInfo { key: "lostcity.primaryRoadSpacingZ", kind: PK_INT, min_txt: "8", max_txt: "128" },
+        78u64 => ProfileKeyInfo { key: "lostcity.primaryRoadOptionalChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        79u64 => ProfileKeyInfo { key: "lostcity.primaryRoadForceEvery", kind: PK_INT, min_txt: "1", max_txt: "16" },
+        80u64 => ProfileKeyInfo { key: "lostcity.secondaryRoadMinCountX", kind: PK_INT, min_txt: "0", max_txt: "128" },
+        81u64 => ProfileKeyInfo { key: "lostcity.secondaryRoadMaxCountX", kind: PK_INT, min_txt: "0", max_txt: "128" },
+        82u64 => ProfileKeyInfo { key: "lostcity.secondaryRoadMinCountZ", kind: PK_INT, min_txt: "0", max_txt: "128" },
+        83u64 => ProfileKeyInfo { key: "lostcity.secondaryRoadMaxCountZ", kind: PK_INT, min_txt: "0", max_txt: "128" },
+        84u64 => ProfileKeyInfo { key: "lostcity.minimumRoadSeparation", kind: PK_INT, min_txt: "2", max_txt: "32" },
+        85u64 => ProfileKeyInfo { key: "lostcity.minimumRoadEdgeDistance", kind: PK_INT, min_txt: "2", max_txt: "32" },
+        86u64 => ProfileKeyInfo { key: "lostcity.tertiaryRoadChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        87u64 => ProfileKeyInfo { key: "lostcity.tertiaryRoadMinLength", kind: PK_INT, min_txt: "1", max_txt: "16" },
+        88u64 => ProfileKeyInfo { key: "lostcity.tertiaryRoadMaxLength", kind: PK_INT, min_txt: "1", max_txt: "32" },
+        89u64 => ProfileKeyInfo { key: "lostcity.multiBuildingStreetConflict", kind: PK_STR, min_txt: "", max_txt: "" },
+        90u64 => ProfileKeyInfo { key: "lostcity.fountainChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        91u64 => ProfileKeyInfo { key: "lostcity.railwayDungeonChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        92u64 => ProfileKeyInfo { key: "lostcity.railwaysCanEnd", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        93u64 => ProfileKeyInfo { key: "lostcity.railwaysEnabled", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        94u64 => ProfileKeyInfo { key: "lostcity.railwayStationsEnabled", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        95u64 => ProfileKeyInfo { key: "lostcity.railwaySurfaceStationsEnabled", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        96u64 => ProfileKeyInfo { key: "lostcity.railwayLevelOffset", kind: PK_INT, min_txt: "-8", max_txt: "2" },
+        97u64 => ProfileKeyInfo { key: "lostcity.railwaySpacingNorthSouth", kind: PK_INT, min_txt: "4", max_txt: "128" },
+        98u64 => ProfileKeyInfo { key: "lostcity.railwaySpacingEastWest", kind: PK_INT, min_txt: "4", max_txt: "128" },
+        99u64 => ProfileKeyInfo { key: "lostcity.multiUseCorner", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        100u64 => ProfileKeyInfo { key: "lostcity.useAvgHeightmap", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        101u64 => ProfileKeyInfo { key: "lostcity.highwayRequiresTwoCities", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        102u64 => ProfileKeyInfo { key: "lostcity.highwayLevelFromCities", kind: PK_INT, min_txt: "0", max_txt: "4" },
+        103u64 => ProfileKeyInfo { key: "lostcity.highwayDistanceMask", kind: PK_INT, min_txt: "0", max_txt: "2147483647" },
+        104u64 => ProfileKeyInfo { key: "lostcity.highwayMainPerlinScale", kind: PK_FLOAT, min_txt: "1.0", max_txt: "1000.0" },
+        105u64 => ProfileKeyInfo { key: "lostcity.highwaySecondaryPerlinScale", kind: PK_FLOAT, min_txt: "1.0", max_txt: "1000.0" },
+        106u64 => ProfileKeyInfo { key: "lostcity.highwayPerlinFactor", kind: PK_FLOAT, min_txt: "-100.0", max_txt: "100.0" },
+        107u64 => ProfileKeyInfo { key: "lostcity.highwaySupports", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        108u64 => ProfileKeyInfo { key: "lostcity.highwayGenerationMode", kind: PK_STR, min_txt: "", max_txt: "" },
+        109u64 => ProfileKeyInfo { key: "lostcity.highwayPlanningCellSize", kind: PK_INT, min_txt: "32", max_txt: "512" },
+        110u64 => ProfileKeyInfo { key: "lostcity.highwayHubSampleSpacing", kind: PK_INT, min_txt: "1", max_txt: "512" },
+        111u64 => ProfileKeyInfo { key: "lostcity.highwayHubMinimumPotential", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        112u64 => ProfileKeyInfo { key: "lostcity.highwayHubSearchRadiusCells", kind: PK_INT, min_txt: "0", max_txt: "8" },
+        113u64 => ProfileKeyInfo { key: "lostcity.highwayMinimumHubDistance", kind: PK_INT, min_txt: "0", max_txt: "4096" },
+        114u64 => ProfileKeyInfo { key: "lostcity.highwayMaximumHubDistance", kind: PK_INT, min_txt: "0", max_txt: "4096" },
+        115u64 => ProfileKeyInfo { key: "lostcity.highwayMaximumConnectionsPerHub", kind: PK_INT, min_txt: "1", max_txt: "8" },
+        116u64 => ProfileKeyInfo { key: "lostcity.highwayMinimumRouteLength", kind: PK_INT, min_txt: "0", max_txt: "4096" },
+        117u64 => ProfileKeyInfo { key: "lostcity.highwayRouteCityPenalty", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1000.0" },
+        118u64 => ProfileKeyInfo { key: "lostcity.highwayNetworkLevel", kind: PK_INT, min_txt: "0", max_txt: "32" },
+        119u64 => ProfileKeyInfo { key: "lostcity.bedrockLayer", kind: PK_INT, min_txt: "0", max_txt: "10" },
+        120u64 => ProfileKeyInfo { key: "lostcity.editMode", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        121u64 => ProfileKeyInfo { key: "lostcity.generateNether", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        122u64 => ProfileKeyInfo { key: "lostcity.generateSpawners", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        123u64 => ProfileKeyInfo { key: "lostcity.generateLoot", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        124u64 => ProfileKeyInfo { key: "lostcity.generateLighting", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        125u64 => ProfileKeyInfo { key: "lostcity.avoidWater", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        126u64 => ProfileKeyInfo { key: "cities.cityChance", kind: PK_FLOAT, min_txt: "-1.0", max_txt: "1.0" },
+        127u64 => ProfileKeyInfo { key: "cities.citySpawnDistance1", kind: PK_INT, min_txt: "0", max_txt: "10000000" },
+        128u64 => ProfileKeyInfo { key: "cities.citySpawnDistance2", kind: PK_INT, min_txt: "0", max_txt: "10000000" },
+        129u64 => ProfileKeyInfo { key: "cities.citySpawnMultiplier1", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        130u64 => ProfileKeyInfo { key: "cities.citySpawnMultiplier2", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        131u64 => ProfileKeyInfo { key: "cities.cityMinRadius", kind: PK_INT, min_txt: "1", max_txt: "2000" },
+        132u64 => ProfileKeyInfo { key: "cities.cityMaxRadius", kind: PK_INT, min_txt: "1", max_txt: "2000" },
+        133u64 => ProfileKeyInfo { key: "cities.cityPerlinScale", kind: PK_FLOAT, min_txt: "-1000000.0", max_txt: "1000000.0" },
+        134u64 => ProfileKeyInfo { key: "cities.cityPerlinOffset", kind: PK_FLOAT, min_txt: "-1000000.0", max_txt: "1000000.0" },
+        135u64 => ProfileKeyInfo { key: "cities.cityPerlinInnerScale", kind: PK_FLOAT, min_txt: "-1000000.0", max_txt: "1000000.0" },
+        136u64 => ProfileKeyInfo { key: "cities.cityThreshold", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        137u64 => ProfileKeyInfo { key: "cities.cityStyleThreshold", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        138u64 => ProfileKeyInfo { key: "cities.cityStyleAlternative", kind: PK_STR, min_txt: "", max_txt: "" },
+        139u64 => ProfileKeyInfo { key: "cities.cityAvoidVoid", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        140u64 => ProfileKeyInfo { key: "cities.cityLevel0Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        141u64 => ProfileKeyInfo { key: "cities.cityLevel1Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        142u64 => ProfileKeyInfo { key: "cities.cityLevel2Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        143u64 => ProfileKeyInfo { key: "cities.cityLevel3Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        144u64 => ProfileKeyInfo { key: "cities.cityLevel4Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        145u64 => ProfileKeyInfo { key: "cities.cityLevel5Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        146u64 => ProfileKeyInfo { key: "cities.cityLevel6Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        147u64 => ProfileKeyInfo { key: "cities.cityLevel7Height", kind: PK_INT, min_txt: "1", max_txt: "384" },
+        148u64 => ProfileKeyInfo { key: "cities.cityMinHeight", kind: PK_INT, min_txt: "-1024", max_txt: "2048" },
+        149u64 => ProfileKeyInfo { key: "cities.cityMaxHeight", kind: PK_INT, min_txt: "-1024", max_txt: "2048" },
+        150u64 => ProfileKeyInfo { key: "cities.oceanCorrectionBorder", kind: PK_INT, min_txt: "-255", max_txt: "255" },
+        151u64 => ProfileKeyInfo { key: "explosions.debrisToNearbyChunkFactor", kind: PK_INT, min_txt: "1", max_txt: "10000" },
+        152u64 => ProfileKeyInfo { key: "explosions.explosionChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        153u64 => ProfileKeyInfo { key: "explosions.explosionMinRadius", kind: PK_INT, min_txt: "1", max_txt: "1000" },
+        154u64 => ProfileKeyInfo { key: "explosions.explosionMaxRadius", kind: PK_INT, min_txt: "1", max_txt: "3000" },
+        155u64 => ProfileKeyInfo { key: "explosions.explosionMinHeight", kind: PK_INT, min_txt: "1", max_txt: "256" },
+        156u64 => ProfileKeyInfo { key: "explosions.explosionMaxHeight", kind: PK_INT, min_txt: "1", max_txt: "256" },
+        157u64 => ProfileKeyInfo { key: "explosions.miniExplosionChance", kind: PK_FLOAT, min_txt: "0.0", max_txt: "1.0" },
+        158u64 => ProfileKeyInfo { key: "explosions.miniExplosionMinRadius", kind: PK_INT, min_txt: "1", max_txt: "1000" },
+        159u64 => ProfileKeyInfo { key: "explosions.miniExplosionMaxRadius", kind: PK_INT, min_txt: "1", max_txt: "3000" },
+        160u64 => ProfileKeyInfo { key: "explosions.miniExplosionMinHeight", kind: PK_INT, min_txt: "1", max_txt: "256" },
+        161u64 => ProfileKeyInfo { key: "explosions.miniExplosionMaxHeight", kind: PK_INT, min_txt: "1", max_txt: "256" },
+        162u64 => ProfileKeyInfo { key: "explosions.explosionsInCitiesOnly", kind: PK_BOOL, min_txt: "", max_txt: "" },
+        _ => ProfileKeyInfo { key: "", kind: PK_STR, min_txt: "", max_txt: "" },
+    }
+}
+
+/// Reads a profile field by dotted `category.key` as a display string.
+pub fn profile_get_str(p: LostCityProfile, key: str) -> str {
+    if key == "client.horizon" { return fmt_f64(p.horizon.to_f64()) }
+    if key == "client.fogRed" { return fmt_f64(p.fog_red.to_f64()) }
+    if key == "client.fogGreen" { return fmt_f64(p.fog_green.to_f64()) }
+    if key == "client.fogBlue" { return fmt_f64(p.fog_blue.to_f64()) }
+    if key == "client.fogDensity" { return fmt_f64(p.fog_density.to_f64()) }
+    if key == "cityspheres.citySphereFactor" { return fmt_f64(p.citysphere_factor.to_f64()) }
+    if key == "cityspheres.citySphereChance" { return fmt_f64(p.citysphere_chance.to_f64()) }
+    if key == "cityspheres.citySphereClearAbove" { return "${p.citysphere_clearabove}" }
+    if key == "cityspheres.citySphereClearAboveUntilAir" { return if p.citysphere_clearabove_until_air { "true" } else { "false" } }
+    if key == "cityspheres.citySphereClearBelow" { return "${p.citysphere_clearbelow}" }
+    if key == "cityspheres.citySphereClearBelowUntilAir" { return if p.citysphere_clearbelow_until_air { "true" } else { "false" } }
+    if key == "cityspheres.sphereSurfaceVariation" { return fmt_f64(p.citysphere_surface_variation.to_f64()) }
+    if key == "cityspheres.outsideSurfaceVariation" { return fmt_f64(p.citysphere_outside_surface_variation.to_f64()) }
+    if key == "cityspheres.monorailChance" { return fmt_f64(p.citysphere_monorail_chance.to_f64()) }
+    if key == "cityspheres.onlyPredefined" { return if p.citysphere_only_predefined { "true" } else { "false" } }
+    if key == "cityspheres.outsideGroundLevel" { return "${p.citysphere_outside_groundlevel}" }
+    if key == "cityspheres.outsideProfile" { return p.citysphere_outside_profile.clone() }
+    if key == "cityspheres.monorailOffset" { return "${p.citysphere_monorail_height_offset}" }
+    if key == "cityspheres.grid32" { return if p.citysphere_32grid { "true" } else { "false" } }
+    if key == "lostcity.description" { return p.description.clone() }
+    if key == "lostcity.extraDescription" { return p.extra_description.clone() }
+    if key == "lostcity.warning" { return p.warning.clone() }
+    if key == "lostcity.worldStyle" { return p.world_style.clone() }
+    if key == "lostcity.icon" { return p.icon_file.clone() }
+    if key == "lostcity.liquidBlock" { return p.liquid_block.clone() }
+    if key == "lostcity.baseBlock" { return p.base_block.clone() }
+    if key == "lostcity.spawnBiome" { return p.spawn_biome.clone() }
+    if key == "lostcity.spawnCity" { return p.spawn_city.clone() }
+    if key == "lostcity.spawnSphere" { return p.spawn_sphere.clone() }
+    if key == "lostcity.spawnNotInBuilding" { return if p.spawn_not_in_building { "true" } else { "false" } }
+    if key == "lostcity.forceSpawnInBuilding" { return if p.force_spawn_in_building { "true" } else { "false" } }
+    if key == "lostcity.forceSpawnBuildings" { return join_csv(p.force_spawn_buildings) }
+    if key == "lostcity.forceSpawnParts" { return join_csv(p.force_spawn_parts) }
+    if key == "lostcity.spawnCheckRadius" { return "${p.spawn_check_radius}" }
+    if key == "lostcity.spawnRadiusIncrease" { return "${p.spawn_radius_increase}" }
+    if key == "lostcity.spawnCheckAttempts" { return "${p.spawn_check_attempts}" }
+    if key == "lostcity.scatteredChanceMultiplier" { return fmt_f64(p.scattered_chance_multiplier.to_f64()) }
+    if key == "lostcity.terrainFixLowerMinOffset" { return "${p.terrain_fix_lower_min_offset}" }
+    if key == "lostcity.terrainFixLowerMaxOffset" { return "${p.terrain_fix_lower_max_offset}" }
+    if key == "lostcity.terrainFixUpperMinOffset" { return "${p.terrain_fix_upper_min_offset}" }
+    if key == "lostcity.terrainFixUpperMaxOffset" { return "${p.terrain_fix_upper_max_offset}" }
+    if key == "lostcity.vineChance" { return fmt_f64(p.vine_chance.to_f64()) }
+    if key == "lostcity.randomLeafBlockChance" { return fmt_f64(p.chance_of_random_leafblocks.to_f64()) }
+    if key == "lostcity.randomLeafBlockThickness" { return "${p.thickness_of_random_leafblocks}" }
+    if key == "lostcity.avoidFoliage" { return if p.avoid_foliage { "true" } else { "false" } }
+    if key == "lostcity.landscapeType" { return landscape_name(p.landscape_type) }
+    if key == "lostcity.rubbleLayer" { return if p.rubblelayer { "true" } else { "false" } }
+    if key == "lostcity.rubbleDirtScale" { return fmt_f64(p.rubble_dirt_scale.to_f64()) }
+    if key == "lostcity.rubbleLeaveScale" { return fmt_f64(p.rubble_leave_scale.to_f64()) }
+    if key == "lostcity.ruinChance" { return fmt_f64(p.ruin_chance.to_f64()) }
+    if key == "lostcity.ruinMinlevelPercent" { return fmt_f64(p.ruin_minlevel_percent.to_f64()) }
+    if key == "lostcity.ruinMaxlevelPercent" { return fmt_f64(p.ruin_maxlevel_percent.to_f64()) }
+    if key == "lostcity.groundLevel" { return "${p.groundlevel}" }
+    if key == "lostcity.seaLevel" { return "${p.sealevel}" }
+    if key == "lostcity.chestWithoutLootChance" { return fmt_f64(p.chest_without_loot_chance.to_f64()) }
+    if key == "lostcity.buildingWithoutLootChance" { return fmt_f64(p.building_without_loot_chance.to_f64()) }
+    if key == "lostcity.buildingChance" { return fmt_f64(p.building_chance.to_f64()) }
+    if key == "lostcity.buildingMinFloors" { return "${p.building_minfloors}" }
+    if key == "lostcity.buildingMaxFloors" { return "${p.building_maxfloors}" }
+    if key == "lostcity.buildingMinFloorsChance" { return "${p.building_minfloors_chance}" }
+    if key == "lostcity.buildingMaxFloorsChance" { return "${p.building_maxfloors_chance}" }
+    if key == "lostcity.buildingMinCellars" { return "${p.building_mincellars}" }
+    if key == "lostcity.buildingMaxCellars" { return "${p.building_maxcellars}" }
+    if key == "lostcity.buildingDoorwayChance" { return fmt_f64(p.building_doorwaychance.to_f64()) }
+    if key == "lostcity.buildingFrontChance" { return fmt_f64(p.building_frontchance.to_f64()) }
+    if key == "lostcity.parkChance" { return fmt_f64(p.park_chance.to_f64()) }
+    if key == "lostcity.openLotParkChance" { return fmt_f64(p.open_lot_park_chance.to_f64()) }
+    if key == "lostcity.corridorChance" { return fmt_f64(p.corridor_chance.to_f64()) }
+    if key == "lostcity.bridgeChance" { return fmt_f64(p.bridge_chance.to_f64()) }
+    if key == "lostcity.plannedPrimaryBridgeChance" { return fmt_f64(p.planned_primary_bridge_chance.to_f64()) }
+    if key == "lostcity.plannedPrimaryBridgeMaxLength" { return "${p.planned_primary_bridge_max_length}" }
+    if key == "lostcity.bridgeSupports" { return if p.bridge_supports { "true" } else { "false" } }
+    if key == "lostcity.parkElevation" { return if p.park_elevation { "true" } else { "false" } }
+    if key == "lostcity.parkBorder" { return if p.park_border { "true" } else { "false" } }
+    if key == "lostcity.parkStreetThreshold" { return "${p.park_street_threshold}" }
+    if key == "lostcity.streetGenerationMode" { return street_mode_name(p.street_generation_mode) }
+    if key == "lostcity.primaryRoadSpacingX" { return "${p.primary_road_spacing_x}" }
+    if key == "lostcity.primaryRoadSpacingZ" { return "${p.primary_road_spacing_z}" }
+    if key == "lostcity.primaryRoadOptionalChance" { return fmt_f64(p.primary_road_optional_chance.to_f64()) }
+    if key == "lostcity.primaryRoadForceEvery" { return "${p.primary_road_force_every}" }
+    if key == "lostcity.secondaryRoadMinCountX" { return "${p.secondary_road_min_count_x}" }
+    if key == "lostcity.secondaryRoadMaxCountX" { return "${p.secondary_road_max_count_x}" }
+    if key == "lostcity.secondaryRoadMinCountZ" { return "${p.secondary_road_min_count_z}" }
+    if key == "lostcity.secondaryRoadMaxCountZ" { return "${p.secondary_road_max_count_z}" }
+    if key == "lostcity.minimumRoadSeparation" { return "${p.minimum_road_separation}" }
+    if key == "lostcity.minimumRoadEdgeDistance" { return "${p.minimum_road_edge_distance}" }
+    if key == "lostcity.tertiaryRoadChance" { return fmt_f64(p.tertiary_road_chance.to_f64()) }
+    if key == "lostcity.tertiaryRoadMinLength" { return "${p.tertiary_road_min_length}" }
+    if key == "lostcity.tertiaryRoadMaxLength" { return "${p.tertiary_road_max_length}" }
+    if key == "lostcity.multiBuildingStreetConflict" { return multi_conflict_name(p.multi_building_street_conflict) }
+    if key == "lostcity.fountainChance" { return fmt_f64(p.fountain_chance.to_f64()) }
+    if key == "lostcity.railwayDungeonChance" { return fmt_f64(p.railway_dungeon_chance.to_f64()) }
+    if key == "lostcity.railwaysCanEnd" { return if p.railways_can_end { "true" } else { "false" } }
+    if key == "lostcity.railwaysEnabled" { return if p.railways_enabled { "true" } else { "false" } }
+    if key == "lostcity.railwayStationsEnabled" { return if p.railway_stations_enabled { "true" } else { "false" } }
+    if key == "lostcity.railwaySurfaceStationsEnabled" { return if p.railway_surface_stations_enabled { "true" } else { "false" } }
+    if key == "lostcity.railwayLevelOffset" { return "${p.railway_level_offset}" }
+    if key == "lostcity.railwaySpacingNorthSouth" { return "${p.railway_spacing_north_south}" }
+    if key == "lostcity.railwaySpacingEastWest" { return "${p.railway_spacing_east_west}" }
+    if key == "lostcity.multiUseCorner" { return if p.multi_use_corner { "true" } else { "false" } }
+    if key == "lostcity.useAvgHeightmap" { return if p.use_avg_heightmap { "true" } else { "false" } }
+    if key == "lostcity.highwayRequiresTwoCities" { return if p.highway_requires_two_cities { "true" } else { "false" } }
+    if key == "lostcity.highwayLevelFromCities" { return "${p.highway_level_from_cities_mode}" }
+    if key == "lostcity.highwayDistanceMask" { return "${p.highway_distance_mask}" }
+    if key == "lostcity.highwayMainPerlinScale" { return fmt_f64(p.highway_mainperlin_scale.to_f64()) }
+    if key == "lostcity.highwaySecondaryPerlinScale" { return fmt_f64(p.highway_secondaryperlin_scale.to_f64()) }
+    if key == "lostcity.highwayPerlinFactor" { return fmt_f64(p.highway_perlin_factor.to_f64()) }
+    if key == "lostcity.highwaySupports" { return if p.highway_supports { "true" } else { "false" } }
+    if key == "lostcity.highwayGenerationMode" { return highway_mode_name(p.highway_generation_mode) }
+    if key == "lostcity.highwayPlanningCellSize" { return "${p.highway_planning_cell_size}" }
+    if key == "lostcity.highwayHubSampleSpacing" { return "${p.highway_hub_sample_spacing}" }
+    if key == "lostcity.highwayHubMinimumPotential" { return fmt_f64(p.highway_hub_minimum_potential.to_f64()) }
+    if key == "lostcity.highwayHubSearchRadiusCells" { return "${p.highway_hub_search_radius_cells}" }
+    if key == "lostcity.highwayMinimumHubDistance" { return "${p.highway_minimum_hub_distance}" }
+    if key == "lostcity.highwayMaximumHubDistance" { return "${p.highway_maximum_hub_distance}" }
+    if key == "lostcity.highwayMaximumConnectionsPerHub" { return "${p.highway_maximum_connections_per_hub}" }
+    if key == "lostcity.highwayMinimumRouteLength" { return "${p.highway_minimum_route_length}" }
+    if key == "lostcity.highwayRouteCityPenalty" { return fmt_f64(p.highway_route_city_penalty.to_f64()) }
+    if key == "lostcity.highwayNetworkLevel" { return "${p.highway_network_level}" }
+    if key == "lostcity.bedrockLayer" { return "${p.bedrock_layer}" }
+    if key == "lostcity.editMode" { return if p.editmode { "true" } else { "false" } }
+    if key == "lostcity.generateNether" { return if p.generate_nether { "true" } else { "false" } }
+    if key == "lostcity.generateSpawners" { return if p.generate_spawners { "true" } else { "false" } }
+    if key == "lostcity.generateLoot" { return if p.generate_loot { "true" } else { "false" } }
+    if key == "lostcity.generateLighting" { return if p.generate_lighting { "true" } else { "false" } }
+    if key == "lostcity.avoidWater" { return if p.avoid_water { "true" } else { "false" } }
+    if key == "cities.cityChance" { return fmt_f64(p.city_chance) }
+    if key == "cities.citySpawnDistance1" { return "${p.city_spawn_distance1}" }
+    if key == "cities.citySpawnDistance2" { return "${p.city_spawn_distance2}" }
+    if key == "cities.citySpawnMultiplier1" { return fmt_f64(p.city_spawn_multiplier1) }
+    if key == "cities.citySpawnMultiplier2" { return fmt_f64(p.city_spawn_multiplier2) }
+    if key == "cities.cityMinRadius" { return "${p.city_minradius}" }
+    if key == "cities.cityMaxRadius" { return "${p.city_maxradius}" }
+    if key == "cities.cityPerlinScale" { return fmt_f64(p.city_perlin_scale) }
+    if key == "cities.cityPerlinOffset" { return fmt_f64(p.city_perlin_offset) }
+    if key == "cities.cityPerlinInnerScale" { return fmt_f64(p.city_perlin_innerscale) }
+    if key == "cities.cityThreshold" { return fmt_f64(p.city_threshold.to_f64()) }
+    if key == "cities.cityStyleThreshold" { return fmt_f64(p.city_style_threshold.to_f64()) }
+    if key == "cities.cityStyleAlternative" { return p.city_style_alternative.clone() }
+    if key == "cities.cityAvoidVoid" { return if p.city_avoid_void { "true" } else { "false" } }
+    if key == "cities.cityLevel0Height" { return "${p.city_level0_height}" }
+    if key == "cities.cityLevel1Height" { return "${p.city_level1_height}" }
+    if key == "cities.cityLevel2Height" { return "${p.city_level2_height}" }
+    if key == "cities.cityLevel3Height" { return "${p.city_level3_height}" }
+    if key == "cities.cityLevel4Height" { return "${p.city_level4_height}" }
+    if key == "cities.cityLevel5Height" { return "${p.city_level5_height}" }
+    if key == "cities.cityLevel6Height" { return "${p.city_level6_height}" }
+    if key == "cities.cityLevel7Height" { return "${p.city_level7_height}" }
+    if key == "cities.cityMinHeight" { return "${p.city_minheight}" }
+    if key == "cities.cityMaxHeight" { return "${p.city_maxheight}" }
+    if key == "cities.oceanCorrectionBorder" { return "${p.ocean_correction_border}" }
+    if key == "explosions.debrisToNearbyChunkFactor" { return "${p.debris_to_nearbychunk_factor}" }
+    if key == "explosions.explosionChance" { return fmt_f64(p.explosion_chance.to_f64()) }
+    if key == "explosions.explosionMinRadius" { return "${p.explosion_minradius}" }
+    if key == "explosions.explosionMaxRadius" { return "${p.explosion_maxradius}" }
+    if key == "explosions.explosionMinHeight" { return "${p.explosion_minheight}" }
+    if key == "explosions.explosionMaxHeight" { return "${p.explosion_maxheight}" }
+    if key == "explosions.miniExplosionChance" { return fmt_f64(p.mini_explosion_chance.to_f64()) }
+    if key == "explosions.miniExplosionMinRadius" { return "${p.mini_explosion_minradius}" }
+    if key == "explosions.miniExplosionMaxRadius" { return "${p.mini_explosion_maxradius}" }
+    if key == "explosions.miniExplosionMinHeight" { return "${p.mini_explosion_minheight}" }
+    if key == "explosions.miniExplosionMaxHeight" { return "${p.mini_explosion_maxheight}" }
+    if key == "explosions.explosionsInCitiesOnly" { return if p.explosions_in_cities_only { "true" } else { "false" } }
+    ""
+}
+
+priv fn parse_bool_strict(s: str) -> Option<bool> {
+    let k: str = ascii_lower(s.trim())
+    if k == "true" || k == "1" || k == "on" { .Some(true) }
+    else if k == "false" || k == "0" || k == "off" { .Some(false) }
+    else { .None }
+}
+
+priv fn parse_i32_range(s: str, lo: i32, hi: i32, mut err: str) -> Option<i32> {
+    let t: str = s.trim()
+    let v_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let .Some(v) = v_opt else {
+        err = "Expected integer between $lo and $hi"
+        return .None
+    }
+    if v < lo.to_i64() || v > hi.to_i64() {
+        err = "Value must be between $lo and $hi"
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn parse_f64_range(s: str, lo: f64, hi: f64, mut err: str) -> Option<f64> {
+    let t: str = s.trim()
+    let v_opt: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+    let .Some(v) = v_opt else {
+        err = "Expected number"
+        return .None
+    }
+    if !std.f64.is_finite(v) || v < lo || v > hi {
+        let ls: str = fmt_f64(lo)
+        let hs: str = fmt_f64(hi)
+        err = "Value must be between $ls and $hs"
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn profile_set_str_inner(mut cand: LostCityProfile, key: str, val: str) -> str {
+    let err: str = ""
+    if key == "client.horizon" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 256.0f64, mut err) else { return err }
+        cand.horizon = v.to_f32()
+        return ""
+    }
+    if key == "client.fogRed" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 1.0f64, mut err) else { return err }
+        cand.fog_red = v.to_f32()
+        return ""
+    }
+    if key == "client.fogGreen" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 1.0f64, mut err) else { return err }
+        cand.fog_green = v.to_f32()
+        return ""
+    }
+    if key == "client.fogBlue" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 1.0f64, mut err) else { return err }
+        cand.fog_blue = v.to_f32()
+        return ""
+    }
+    if key == "client.fogDensity" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 1.0f64, mut err) else { return err }
+        cand.fog_density = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.citySphereFactor" {
+        let .Some(v) = parse_f64_range(val, 0.1f64, 10.0f64, mut err) else { return err }
+        cand.citysphere_factor = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.citySphereChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.citysphere_chance = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.citySphereClearAbove" {
+        let .Some(v) = parse_i32_range(val, 0i32, 1024i32, mut err) else { return err }
+        cand.citysphere_clearabove = v
+        return ""
+    }
+    if key == "cityspheres.citySphereClearAboveUntilAir" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.citysphere_clearabove_until_air = v
+        return ""
+    }
+    if key == "cityspheres.citySphereClearBelow" {
+        let .Some(v) = parse_i32_range(val, 0i32, 1024i32, mut err) else { return err }
+        cand.citysphere_clearbelow = v
+        return ""
+    }
+    if key == "cityspheres.citySphereClearBelowUntilAir" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.citysphere_clearbelow_until_air = v
+        return ""
+    }
+    if key == "cityspheres.sphereSurfaceVariation" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.citysphere_surface_variation = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.outsideSurfaceVariation" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.citysphere_outside_surface_variation = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.monorailChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.citysphere_monorail_chance = v.to_f32()
+        return ""
+    }
+    if key == "cityspheres.onlyPredefined" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.citysphere_only_predefined = v
+        return ""
+    }
+    if key == "cityspheres.outsideGroundLevel" {
+        let .Some(v) = parse_i32_range(val, -1i32, 256i32, mut err) else { return err }
+        cand.citysphere_outside_groundlevel = v
+        return ""
+    }
+    if key == "cityspheres.outsideProfile" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.citysphere_outside_profile = val.clone()
+        return ""
+    }
+    if key == "cityspheres.monorailOffset" {
+        let .Some(v) = parse_i32_range(val, -100i32, 100i32, mut err) else { return err }
+        cand.citysphere_monorail_height_offset = v
+        return ""
+    }
+    if key == "cityspheres.grid32" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.citysphere_32grid = v
+        return ""
+    }
+    if key == "lostcity.description" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.description = val.clone()
+        return ""
+    }
+    if key == "lostcity.extraDescription" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.extra_description = val.clone()
+        return ""
+    }
+    if key == "lostcity.warning" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.warning = val.clone()
+        return ""
+    }
+    if key == "lostcity.worldStyle" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.world_style = val.clone()
+        return ""
+    }
+    if key == "lostcity.icon" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.icon_file = val.clone()
+        return ""
+    }
+    if key == "lostcity.liquidBlock" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.liquid_block = val.clone()
+        return ""
+    }
+    if key == "lostcity.baseBlock" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.base_block = val.clone()
+        return ""
+    }
+    if key == "lostcity.spawnBiome" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.spawn_biome = val.clone()
+        return ""
+    }
+    if key == "lostcity.spawnCity" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.spawn_city = val.clone()
+        return ""
+    }
+    if key == "lostcity.spawnSphere" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.spawn_sphere = val.clone()
+        return ""
+    }
+    if key == "lostcity.spawnNotInBuilding" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.spawn_not_in_building = v
+        return ""
+    }
+    if key == "lostcity.forceSpawnInBuilding" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.force_spawn_in_building = v
+        return ""
+    }
+    if key == "lostcity.forceSpawnBuildings" {
+        cand.force_spawn_buildings = split_csv(val)
+        return ""
+    }
+    if key == "lostcity.forceSpawnParts" {
+        cand.force_spawn_parts = split_csv(val)
+        return ""
+    }
+    if key == "lostcity.spawnCheckRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 100000i32, mut err) else { return err }
+        cand.spawn_check_radius = v
+        return ""
+    }
+    if key == "lostcity.spawnRadiusIncrease" {
+        let .Some(v) = parse_i32_range(val, 1i32, 100000i32, mut err) else { return err }
+        cand.spawn_radius_increase = v
+        return ""
+    }
+    if key == "lostcity.spawnCheckAttempts" {
+        let .Some(v) = parse_i32_range(val, 1i32, 1000000i32, mut err) else { return err }
+        cand.spawn_check_attempts = v
+        return ""
+    }
+    if key == "lostcity.scatteredChanceMultiplier" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 100.0f64, mut err) else { return err }
+        cand.scattered_chance_multiplier = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.terrainFixLowerMinOffset" {
+        let .Some(v) = parse_i32_range(val, -40i32, 40i32, mut err) else { return err }
+        cand.terrain_fix_lower_min_offset = v
+        return ""
+    }
+    if key == "lostcity.terrainFixLowerMaxOffset" {
+        let .Some(v) = parse_i32_range(val, -40i32, 40i32, mut err) else { return err }
+        cand.terrain_fix_lower_max_offset = v
+        return ""
+    }
+    if key == "lostcity.terrainFixUpperMinOffset" {
+        let .Some(v) = parse_i32_range(val, -40i32, 40i32, mut err) else { return err }
+        cand.terrain_fix_upper_min_offset = v
+        return ""
+    }
+    if key == "lostcity.terrainFixUpperMaxOffset" {
+        let .Some(v) = parse_i32_range(val, -40i32, 40i32, mut err) else { return err }
+        cand.terrain_fix_upper_max_offset = v
+        return ""
+    }
+    if key == "lostcity.vineChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.vine_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.randomLeafBlockChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.chance_of_random_leafblocks = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.randomLeafBlockThickness" {
+        let .Some(v) = parse_i32_range(val, 1i32, 8i32, mut err) else { return err }
+        cand.thickness_of_random_leafblocks = v
+        return ""
+    }
+    if key == "lostcity.avoidFoliage" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.avoid_foliage = v
+        return ""
+    }
+    if key == "lostcity.landscapeType" {
+        let .Some(v) = landscape_from_str(val) else { return "Invalid value for landscapeType" }
+        cand.landscape_type = v
+        return ""
+    }
+    if key == "lostcity.rubbleLayer" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.rubblelayer = v
+        return ""
+    }
+    if key == "lostcity.rubbleDirtScale" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 100.0f64, mut err) else { return err }
+        cand.rubble_dirt_scale = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.rubbleLeaveScale" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 100.0f64, mut err) else { return err }
+        cand.rubble_leave_scale = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.ruinChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.ruin_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.ruinMinlevelPercent" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.ruin_minlevel_percent = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.ruinMaxlevelPercent" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.ruin_maxlevel_percent = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.groundLevel" {
+        let .Some(v) = parse_i32_range(val, 2i32, 256i32, mut err) else { return err }
+        cand.groundlevel = v
+        return ""
+    }
+    if key == "lostcity.seaLevel" {
+        let .Some(v) = parse_i32_range(val, -1i32, 256i32, mut err) else { return err }
+        cand.sealevel = v
+        return ""
+    }
+    if key == "lostcity.chestWithoutLootChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.chest_without_loot_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.buildingWithoutLootChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.building_without_loot_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.buildingChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.building_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.buildingMinFloors" {
+        let .Some(v) = parse_i32_range(val, 0i32, 60i32, mut err) else { return err }
+        cand.building_minfloors = v
+        return ""
+    }
+    if key == "lostcity.buildingMaxFloors" {
+        let .Some(v) = parse_i32_range(val, 0i32, 60i32, mut err) else { return err }
+        cand.building_maxfloors = v
+        return ""
+    }
+    if key == "lostcity.buildingMinFloorsChance" {
+        let .Some(v) = parse_i32_range(val, 1i32, 60i32, mut err) else { return err }
+        cand.building_minfloors_chance = v
+        return ""
+    }
+    if key == "lostcity.buildingMaxFloorsChance" {
+        let .Some(v) = parse_i32_range(val, 1i32, 60i32, mut err) else { return err }
+        cand.building_maxfloors_chance = v
+        return ""
+    }
+    if key == "lostcity.buildingMinCellars" {
+        let .Some(v) = parse_i32_range(val, 0i32, 20i32, mut err) else { return err }
+        cand.building_mincellars = v
+        return ""
+    }
+    if key == "lostcity.buildingMaxCellars" {
+        let .Some(v) = parse_i32_range(val, 0i32, 20i32, mut err) else { return err }
+        cand.building_maxcellars = v
+        return ""
+    }
+    if key == "lostcity.buildingDoorwayChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.building_doorwaychance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.buildingFrontChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.building_frontchance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.parkChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.park_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.openLotParkChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.open_lot_park_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.corridorChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.corridor_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.bridgeChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.bridge_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.plannedPrimaryBridgeChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.planned_primary_bridge_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.plannedPrimaryBridgeMaxLength" {
+        let .Some(v) = parse_i32_range(val, 1i32, 64i32, mut err) else { return err }
+        cand.planned_primary_bridge_max_length = v
+        return ""
+    }
+    if key == "lostcity.bridgeSupports" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.bridge_supports = v
+        return ""
+    }
+    if key == "lostcity.parkElevation" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.park_elevation = v
+        return ""
+    }
+    if key == "lostcity.parkBorder" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.park_border = v
+        return ""
+    }
+    if key == "lostcity.parkStreetThreshold" {
+        let .Some(v) = parse_i32_range(val, 0i32, 8i32, mut err) else { return err }
+        cand.park_street_threshold = v
+        return ""
+    }
+    if key == "lostcity.streetGenerationMode" {
+        let .Some(v) = street_mode_from_str(val) else { return "Invalid value for streetGenerationMode" }
+        cand.street_generation_mode = v
+        return ""
+    }
+    if key == "lostcity.primaryRoadSpacingX" {
+        let .Some(v) = parse_i32_range(val, 8i32, 128i32, mut err) else { return err }
+        cand.primary_road_spacing_x = v
+        return ""
+    }
+    if key == "lostcity.primaryRoadSpacingZ" {
+        let .Some(v) = parse_i32_range(val, 8i32, 128i32, mut err) else { return err }
+        cand.primary_road_spacing_z = v
+        return ""
+    }
+    if key == "lostcity.primaryRoadOptionalChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.primary_road_optional_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.primaryRoadForceEvery" {
+        let .Some(v) = parse_i32_range(val, 1i32, 16i32, mut err) else { return err }
+        cand.primary_road_force_every = v
+        return ""
+    }
+    if key == "lostcity.secondaryRoadMinCountX" {
+        let .Some(v) = parse_i32_range(val, 0i32, 128i32, mut err) else { return err }
+        cand.secondary_road_min_count_x = v
+        return ""
+    }
+    if key == "lostcity.secondaryRoadMaxCountX" {
+        let .Some(v) = parse_i32_range(val, 0i32, 128i32, mut err) else { return err }
+        cand.secondary_road_max_count_x = v
+        return ""
+    }
+    if key == "lostcity.secondaryRoadMinCountZ" {
+        let .Some(v) = parse_i32_range(val, 0i32, 128i32, mut err) else { return err }
+        cand.secondary_road_min_count_z = v
+        return ""
+    }
+    if key == "lostcity.secondaryRoadMaxCountZ" {
+        let .Some(v) = parse_i32_range(val, 0i32, 128i32, mut err) else { return err }
+        cand.secondary_road_max_count_z = v
+        return ""
+    }
+    if key == "lostcity.minimumRoadSeparation" {
+        let .Some(v) = parse_i32_range(val, 2i32, 32i32, mut err) else { return err }
+        cand.minimum_road_separation = v
+        return ""
+    }
+    if key == "lostcity.minimumRoadEdgeDistance" {
+        let .Some(v) = parse_i32_range(val, 2i32, 32i32, mut err) else { return err }
+        cand.minimum_road_edge_distance = v
+        return ""
+    }
+    if key == "lostcity.tertiaryRoadChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.tertiary_road_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.tertiaryRoadMinLength" {
+        let .Some(v) = parse_i32_range(val, 1i32, 16i32, mut err) else { return err }
+        cand.tertiary_road_min_length = v
+        return ""
+    }
+    if key == "lostcity.tertiaryRoadMaxLength" {
+        let .Some(v) = parse_i32_range(val, 1i32, 32i32, mut err) else { return err }
+        cand.tertiary_road_max_length = v
+        return ""
+    }
+    if key == "lostcity.multiBuildingStreetConflict" {
+        let .Some(v) = multi_conflict_from_str(val) else { return "Invalid value for multiBuildingStreetConflict" }
+        cand.multi_building_street_conflict = v
+        return ""
+    }
+    if key == "lostcity.fountainChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.fountain_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.railwayDungeonChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.railway_dungeon_chance = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.railwaysCanEnd" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.railways_can_end = v
+        return ""
+    }
+    if key == "lostcity.railwaysEnabled" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.railways_enabled = v
+        return ""
+    }
+    if key == "lostcity.railwayStationsEnabled" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.railway_stations_enabled = v
+        return ""
+    }
+    if key == "lostcity.railwaySurfaceStationsEnabled" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.railway_surface_stations_enabled = v
+        return ""
+    }
+    if key == "lostcity.railwayLevelOffset" {
+        let .Some(v) = parse_i32_range(val, -8i32, 2i32, mut err) else { return err }
+        cand.railway_level_offset = v
+        return ""
+    }
+    if key == "lostcity.railwaySpacingNorthSouth" {
+        let .Some(v) = parse_i32_range(val, 4i32, 128i32, mut err) else { return err }
+        cand.railway_spacing_north_south = v
+        return ""
+    }
+    if key == "lostcity.railwaySpacingEastWest" {
+        let .Some(v) = parse_i32_range(val, 4i32, 128i32, mut err) else { return err }
+        cand.railway_spacing_east_west = v
+        return ""
+    }
+    if key == "lostcity.multiUseCorner" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.multi_use_corner = v
+        return ""
+    }
+    if key == "lostcity.useAvgHeightmap" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.use_avg_heightmap = v
+        return ""
+    }
+    if key == "lostcity.highwayRequiresTwoCities" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.highway_requires_two_cities = v
+        return ""
+    }
+    if key == "lostcity.highwayLevelFromCities" {
+        let .Some(v) = parse_i32_range(val, 0i32, 4i32, mut err) else { return err }
+        cand.highway_level_from_cities_mode = v
+        return ""
+    }
+    if key == "lostcity.highwayDistanceMask" {
+        let .Some(v) = parse_i32_range(val, 0i32, 2147483647i32, mut err) else { return err }
+        cand.highway_distance_mask = v
+        return ""
+    }
+    if key == "lostcity.highwayMainPerlinScale" {
+        let .Some(v) = parse_f64_range(val, 1.0f64, 1000.0f64, mut err) else { return err }
+        cand.highway_mainperlin_scale = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.highwaySecondaryPerlinScale" {
+        let .Some(v) = parse_f64_range(val, 1.0f64, 1000.0f64, mut err) else { return err }
+        cand.highway_secondaryperlin_scale = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.highwayPerlinFactor" {
+        let .Some(v) = parse_f64_range(val, -100.0f64, 100.0f64, mut err) else { return err }
+        cand.highway_perlin_factor = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.highwaySupports" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.highway_supports = v
+        return ""
+    }
+    if key == "lostcity.highwayGenerationMode" {
+        let .Some(v) = highway_mode_from_str(val) else { return "Invalid value for highwayGenerationMode" }
+        cand.highway_generation_mode = v
+        return ""
+    }
+    if key == "lostcity.highwayPlanningCellSize" {
+        let .Some(v) = parse_i32_range(val, 32i32, 512i32, mut err) else { return err }
+        cand.highway_planning_cell_size = v
+        return ""
+    }
+    if key == "lostcity.highwayHubSampleSpacing" {
+        let .Some(v) = parse_i32_range(val, 1i32, 512i32, mut err) else { return err }
+        cand.highway_hub_sample_spacing = v
+        return ""
+    }
+    if key == "lostcity.highwayHubMinimumPotential" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.highway_hub_minimum_potential = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.highwayHubSearchRadiusCells" {
+        let .Some(v) = parse_i32_range(val, 0i32, 8i32, mut err) else { return err }
+        cand.highway_hub_search_radius_cells = v
+        return ""
+    }
+    if key == "lostcity.highwayMinimumHubDistance" {
+        let .Some(v) = parse_i32_range(val, 0i32, 4096i32, mut err) else { return err }
+        cand.highway_minimum_hub_distance = v
+        return ""
+    }
+    if key == "lostcity.highwayMaximumHubDistance" {
+        let .Some(v) = parse_i32_range(val, 0i32, 4096i32, mut err) else { return err }
+        cand.highway_maximum_hub_distance = v
+        return ""
+    }
+    if key == "lostcity.highwayMaximumConnectionsPerHub" {
+        let .Some(v) = parse_i32_range(val, 1i32, 8i32, mut err) else { return err }
+        cand.highway_maximum_connections_per_hub = v
+        return ""
+    }
+    if key == "lostcity.highwayMinimumRouteLength" {
+        let .Some(v) = parse_i32_range(val, 0i32, 4096i32, mut err) else { return err }
+        cand.highway_minimum_route_length = v
+        return ""
+    }
+    if key == "lostcity.highwayRouteCityPenalty" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1000.0f64, mut err) else { return err }
+        cand.highway_route_city_penalty = v.to_f32()
+        return ""
+    }
+    if key == "lostcity.highwayNetworkLevel" {
+        let .Some(v) = parse_i32_range(val, 0i32, 32i32, mut err) else { return err }
+        cand.highway_network_level = v
+        return ""
+    }
+    if key == "lostcity.bedrockLayer" {
+        let .Some(v) = parse_i32_range(val, 0i32, 10i32, mut err) else { return err }
+        cand.bedrock_layer = v
+        return ""
+    }
+    if key == "lostcity.editMode" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.editmode = v
+        return ""
+    }
+    if key == "lostcity.generateNether" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.generate_nether = v
+        return ""
+    }
+    if key == "lostcity.generateSpawners" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.generate_spawners = v
+        return ""
+    }
+    if key == "lostcity.generateLoot" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.generate_loot = v
+        return ""
+    }
+    if key == "lostcity.generateLighting" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.generate_lighting = v
+        return ""
+    }
+    if key == "lostcity.avoidWater" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.avoid_water = v
+        return ""
+    }
+    if key == "cities.cityChance" {
+        let .Some(v) = parse_f64_range(val, -1.0f64, 1.0f64, mut err) else { return err }
+        cand.city_chance = v
+        return ""
+    }
+    if key == "cities.citySpawnDistance1" {
+        let .Some(v) = parse_i32_range(val, 0i32, 10000000i32, mut err) else { return err }
+        cand.city_spawn_distance1 = v
+        return ""
+    }
+    if key == "cities.citySpawnDistance2" {
+        let .Some(v) = parse_i32_range(val, 0i32, 10000000i32, mut err) else { return err }
+        cand.city_spawn_distance2 = v
+        return ""
+    }
+    if key == "cities.citySpawnMultiplier1" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.city_spawn_multiplier1 = v
+        return ""
+    }
+    if key == "cities.citySpawnMultiplier2" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.city_spawn_multiplier2 = v
+        return ""
+    }
+    if key == "cities.cityMinRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 2000i32, mut err) else { return err }
+        cand.city_minradius = v
+        return ""
+    }
+    if key == "cities.cityMaxRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 2000i32, mut err) else { return err }
+        cand.city_maxradius = v
+        return ""
+    }
+    if key == "cities.cityPerlinScale" {
+        let .Some(v) = parse_f64_range(val, -1000000.0f64, 1000000.0f64, mut err) else { return err }
+        cand.city_perlin_scale = v
+        return ""
+    }
+    if key == "cities.cityPerlinOffset" {
+        let .Some(v) = parse_f64_range(val, -1000000.0f64, 1000000.0f64, mut err) else { return err }
+        cand.city_perlin_offset = v
+        return ""
+    }
+    if key == "cities.cityPerlinInnerScale" {
+        let .Some(v) = parse_f64_range(val, -1000000.0f64, 1000000.0f64, mut err) else { return err }
+        cand.city_perlin_innerscale = v
+        return ""
+    }
+    if key == "cities.cityThreshold" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.city_threshold = v.to_f32()
+        return ""
+    }
+    if key == "cities.cityStyleThreshold" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.city_style_threshold = v.to_f32()
+        return ""
+    }
+    if key == "cities.cityStyleAlternative" {
+        if val.len() > 256u64 { return "String too long (max 256 bytes)" }
+        cand.city_style_alternative = val.clone()
+        return ""
+    }
+    if key == "cities.cityAvoidVoid" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.city_avoid_void = v
+        return ""
+    }
+    if key == "cities.cityLevel0Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level0_height = v
+        return ""
+    }
+    if key == "cities.cityLevel1Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level1_height = v
+        return ""
+    }
+    if key == "cities.cityLevel2Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level2_height = v
+        return ""
+    }
+    if key == "cities.cityLevel3Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level3_height = v
+        return ""
+    }
+    if key == "cities.cityLevel4Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level4_height = v
+        return ""
+    }
+    if key == "cities.cityLevel5Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level5_height = v
+        return ""
+    }
+    if key == "cities.cityLevel6Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level6_height = v
+        return ""
+    }
+    if key == "cities.cityLevel7Height" {
+        let .Some(v) = parse_i32_range(val, 1i32, 384i32, mut err) else { return err }
+        cand.city_level7_height = v
+        return ""
+    }
+    if key == "cities.cityMinHeight" {
+        let .Some(v) = parse_i32_range(val, -1024i32, 2048i32, mut err) else { return err }
+        cand.city_minheight = v
+        return ""
+    }
+    if key == "cities.cityMaxHeight" {
+        let .Some(v) = parse_i32_range(val, -1024i32, 2048i32, mut err) else { return err }
+        cand.city_maxheight = v
+        return ""
+    }
+    if key == "cities.oceanCorrectionBorder" {
+        let .Some(v) = parse_i32_range(val, -255i32, 255i32, mut err) else { return err }
+        cand.ocean_correction_border = v
+        return ""
+    }
+    if key == "explosions.debrisToNearbyChunkFactor" {
+        let .Some(v) = parse_i32_range(val, 1i32, 10000i32, mut err) else { return err }
+        cand.debris_to_nearbychunk_factor = v
+        return ""
+    }
+    if key == "explosions.explosionChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.explosion_chance = v.to_f32()
+        return ""
+    }
+    if key == "explosions.explosionMinRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 1000i32, mut err) else { return err }
+        cand.explosion_minradius = v
+        return ""
+    }
+    if key == "explosions.explosionMaxRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 3000i32, mut err) else { return err }
+        cand.explosion_maxradius = v
+        return ""
+    }
+    if key == "explosions.explosionMinHeight" {
+        let .Some(v) = parse_i32_range(val, 1i32, 256i32, mut err) else { return err }
+        cand.explosion_minheight = v
+        return ""
+    }
+    if key == "explosions.explosionMaxHeight" {
+        let .Some(v) = parse_i32_range(val, 1i32, 256i32, mut err) else { return err }
+        cand.explosion_maxheight = v
+        return ""
+    }
+    if key == "explosions.miniExplosionChance" {
+        let .Some(v) = parse_f64_range(val, 0.0f64, 1.0f64, mut err) else { return err }
+        cand.mini_explosion_chance = v.to_f32()
+        return ""
+    }
+    if key == "explosions.miniExplosionMinRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 1000i32, mut err) else { return err }
+        cand.mini_explosion_minradius = v
+        return ""
+    }
+    if key == "explosions.miniExplosionMaxRadius" {
+        let .Some(v) = parse_i32_range(val, 1i32, 3000i32, mut err) else { return err }
+        cand.mini_explosion_maxradius = v
+        return ""
+    }
+    if key == "explosions.miniExplosionMinHeight" {
+        let .Some(v) = parse_i32_range(val, 1i32, 256i32, mut err) else { return err }
+        cand.mini_explosion_minheight = v
+        return ""
+    }
+    if key == "explosions.miniExplosionMaxHeight" {
+        let .Some(v) = parse_i32_range(val, 1i32, 256i32, mut err) else { return err }
+        cand.mini_explosion_maxheight = v
+        return ""
+    }
+    if key == "explosions.explosionsInCitiesOnly" {
+        let .Some(v) = parse_bool_strict(val) else { return "Expected true or false" }
+        cand.explosions_in_cities_only = v
+        return ""
+    }
+    "Unknown key '$key'"
+}
+
+/// Applies a single validated `category.key` update onto `p` (atomic: leaves `p` unchanged on error).
+/// Returns `""` on success or a human-readable error message on rejection.
+pub fn profile_set_str(mut p: LostCityProfile, key: str, val: str) -> str {
+    let cand: LostCityProfile = profile_clone(p)
+    let err: str = profile_set_str_inner(mut cand, key, val)
+    if !err.is_empty() { return err }
+    let verr: str = profile_validate(cand)
+    if !verr.is_empty() { return verr }
+    p = move cand
+    ""
+}
+
+priv fn jw_kv_sep(mut b: std.bytes.Bytes, mut first: bool, key: str) {
+    if !first { b.push_byte(',') }
+    first = false
+    b.push_str("\n    ")
+    j_write_str(mut b, key)
+    b.push_str(": ")
+}
+
+priv fn jw_str_list(mut b: std.bytes.Bytes, v: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < v.len() {
+        if i > 0u64 { b.push_byte(',') }
+        j_write_str(mut b, v[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+/// Serializes `p` to upstream-compatible categorized JSON (`{ "public": ..., "lostcity": { ... }, ... }`).
+pub fn profile_to_json(p: LostCityProfile, include_public: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{")
+    let cfirst: bool = true
+    if include_public {
+        b.push_str("\n  \"public\": ")
+        b.push_str(if p.is_public { "true" } else { "false" })
+        cfirst = false
+    }
+    if !cfirst { b.push_byte(',') }
+    cfirst = false
+    b.push_str("\n  \"lostcity\": {")
+    {
+        let f: bool = true
+        jw_kv_sep(mut b, mut f, "description")
+        j_write_str(mut b, p.description)
+        jw_kv_sep(mut b, mut f, "extraDescription")
+        j_write_str(mut b, p.extra_description)
+        jw_kv_sep(mut b, mut f, "warning")
+        j_write_str(mut b, p.warning)
+        jw_kv_sep(mut b, mut f, "worldStyle")
+        j_write_str(mut b, p.world_style)
+        jw_kv_sep(mut b, mut f, "icon")
+        j_write_str(mut b, p.icon_file)
+        jw_kv_sep(mut b, mut f, "liquidBlock")
+        j_write_str(mut b, p.liquid_block)
+        jw_kv_sep(mut b, mut f, "baseBlock")
+        j_write_str(mut b, p.base_block)
+        jw_kv_sep(mut b, mut f, "spawnBiome")
+        j_write_str(mut b, p.spawn_biome)
+        jw_kv_sep(mut b, mut f, "spawnCity")
+        j_write_str(mut b, p.spawn_city)
+        jw_kv_sep(mut b, mut f, "spawnSphere")
+        j_write_str(mut b, p.spawn_sphere)
+        jw_kv_sep(mut b, mut f, "spawnNotInBuilding")
+        b.push_str(if p.spawn_not_in_building { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "forceSpawnInBuilding")
+        b.push_str(if p.force_spawn_in_building { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "forceSpawnBuildings")
+        jw_str_list(mut b, p.force_spawn_buildings)
+        jw_kv_sep(mut b, mut f, "forceSpawnParts")
+        jw_str_list(mut b, p.force_spawn_parts)
+        jw_kv_sep(mut b, mut f, "spawnCheckRadius")
+        b.push_i64(p.spawn_check_radius.to_i64())
+        jw_kv_sep(mut b, mut f, "spawnRadiusIncrease")
+        b.push_i64(p.spawn_radius_increase.to_i64())
+        jw_kv_sep(mut b, mut f, "spawnCheckAttempts")
+        b.push_i64(p.spawn_check_attempts.to_i64())
+        jw_kv_sep(mut b, mut f, "scatteredChanceMultiplier")
+        b.push_str(fmt_f64(p.scattered_chance_multiplier.to_f64()))
+        jw_kv_sep(mut b, mut f, "terrainFixLowerMinOffset")
+        b.push_i64(p.terrain_fix_lower_min_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "terrainFixLowerMaxOffset")
+        b.push_i64(p.terrain_fix_lower_max_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "terrainFixUpperMinOffset")
+        b.push_i64(p.terrain_fix_upper_min_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "terrainFixUpperMaxOffset")
+        b.push_i64(p.terrain_fix_upper_max_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "vineChance")
+        b.push_str(fmt_f64(p.vine_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "randomLeafBlockChance")
+        b.push_str(fmt_f64(p.chance_of_random_leafblocks.to_f64()))
+        jw_kv_sep(mut b, mut f, "randomLeafBlockThickness")
+        b.push_i64(p.thickness_of_random_leafblocks.to_i64())
+        jw_kv_sep(mut b, mut f, "avoidFoliage")
+        b.push_str(if p.avoid_foliage { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "landscapeType")
+        j_write_str(mut b, landscape_name(p.landscape_type))
+        jw_kv_sep(mut b, mut f, "rubbleLayer")
+        b.push_str(if p.rubblelayer { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "rubbleDirtScale")
+        b.push_str(fmt_f64(p.rubble_dirt_scale.to_f64()))
+        jw_kv_sep(mut b, mut f, "rubbleLeaveScale")
+        b.push_str(fmt_f64(p.rubble_leave_scale.to_f64()))
+        jw_kv_sep(mut b, mut f, "ruinChance")
+        b.push_str(fmt_f64(p.ruin_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "ruinMinlevelPercent")
+        b.push_str(fmt_f64(p.ruin_minlevel_percent.to_f64()))
+        jw_kv_sep(mut b, mut f, "ruinMaxlevelPercent")
+        b.push_str(fmt_f64(p.ruin_maxlevel_percent.to_f64()))
+        jw_kv_sep(mut b, mut f, "groundLevel")
+        b.push_i64(p.groundlevel.to_i64())
+        jw_kv_sep(mut b, mut f, "seaLevel")
+        b.push_i64(p.sealevel.to_i64())
+        jw_kv_sep(mut b, mut f, "chestWithoutLootChance")
+        b.push_str(fmt_f64(p.chest_without_loot_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "buildingWithoutLootChance")
+        b.push_str(fmt_f64(p.building_without_loot_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "buildingChance")
+        b.push_str(fmt_f64(p.building_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "buildingMinFloors")
+        b.push_i64(p.building_minfloors.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingMaxFloors")
+        b.push_i64(p.building_maxfloors.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingMinFloorsChance")
+        b.push_i64(p.building_minfloors_chance.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingMaxFloorsChance")
+        b.push_i64(p.building_maxfloors_chance.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingMinCellars")
+        b.push_i64(p.building_mincellars.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingMaxCellars")
+        b.push_i64(p.building_maxcellars.to_i64())
+        jw_kv_sep(mut b, mut f, "buildingDoorwayChance")
+        b.push_str(fmt_f64(p.building_doorwaychance.to_f64()))
+        jw_kv_sep(mut b, mut f, "buildingFrontChance")
+        b.push_str(fmt_f64(p.building_frontchance.to_f64()))
+        jw_kv_sep(mut b, mut f, "parkChance")
+        b.push_str(fmt_f64(p.park_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "openLotParkChance")
+        b.push_str(fmt_f64(p.open_lot_park_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "corridorChance")
+        b.push_str(fmt_f64(p.corridor_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "bridgeChance")
+        b.push_str(fmt_f64(p.bridge_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "plannedPrimaryBridgeChance")
+        b.push_str(fmt_f64(p.planned_primary_bridge_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "plannedPrimaryBridgeMaxLength")
+        b.push_i64(p.planned_primary_bridge_max_length.to_i64())
+        jw_kv_sep(mut b, mut f, "bridgeSupports")
+        b.push_str(if p.bridge_supports { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "parkElevation")
+        b.push_str(if p.park_elevation { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "parkBorder")
+        b.push_str(if p.park_border { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "parkStreetThreshold")
+        b.push_i64(p.park_street_threshold.to_i64())
+        jw_kv_sep(mut b, mut f, "streetGenerationMode")
+        j_write_str(mut b, street_mode_name(p.street_generation_mode))
+        jw_kv_sep(mut b, mut f, "primaryRoadSpacingX")
+        b.push_i64(p.primary_road_spacing_x.to_i64())
+        jw_kv_sep(mut b, mut f, "primaryRoadSpacingZ")
+        b.push_i64(p.primary_road_spacing_z.to_i64())
+        jw_kv_sep(mut b, mut f, "primaryRoadOptionalChance")
+        b.push_str(fmt_f64(p.primary_road_optional_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "primaryRoadForceEvery")
+        b.push_i64(p.primary_road_force_every.to_i64())
+        jw_kv_sep(mut b, mut f, "secondaryRoadMinCountX")
+        b.push_i64(p.secondary_road_min_count_x.to_i64())
+        jw_kv_sep(mut b, mut f, "secondaryRoadMaxCountX")
+        b.push_i64(p.secondary_road_max_count_x.to_i64())
+        jw_kv_sep(mut b, mut f, "secondaryRoadMinCountZ")
+        b.push_i64(p.secondary_road_min_count_z.to_i64())
+        jw_kv_sep(mut b, mut f, "secondaryRoadMaxCountZ")
+        b.push_i64(p.secondary_road_max_count_z.to_i64())
+        jw_kv_sep(mut b, mut f, "minimumRoadSeparation")
+        b.push_i64(p.minimum_road_separation.to_i64())
+        jw_kv_sep(mut b, mut f, "minimumRoadEdgeDistance")
+        b.push_i64(p.minimum_road_edge_distance.to_i64())
+        jw_kv_sep(mut b, mut f, "tertiaryRoadChance")
+        b.push_str(fmt_f64(p.tertiary_road_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "tertiaryRoadMinLength")
+        b.push_i64(p.tertiary_road_min_length.to_i64())
+        jw_kv_sep(mut b, mut f, "tertiaryRoadMaxLength")
+        b.push_i64(p.tertiary_road_max_length.to_i64())
+        jw_kv_sep(mut b, mut f, "multiBuildingStreetConflict")
+        j_write_str(mut b, multi_conflict_name(p.multi_building_street_conflict))
+        jw_kv_sep(mut b, mut f, "fountainChance")
+        b.push_str(fmt_f64(p.fountain_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "railwayDungeonChance")
+        b.push_str(fmt_f64(p.railway_dungeon_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "railwaysCanEnd")
+        b.push_str(if p.railways_can_end { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "railwaysEnabled")
+        b.push_str(if p.railways_enabled { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "railwayStationsEnabled")
+        b.push_str(if p.railway_stations_enabled { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "railwaySurfaceStationsEnabled")
+        b.push_str(if p.railway_surface_stations_enabled { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "railwayLevelOffset")
+        b.push_i64(p.railway_level_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "railwaySpacingNorthSouth")
+        b.push_i64(p.railway_spacing_north_south.to_i64())
+        jw_kv_sep(mut b, mut f, "railwaySpacingEastWest")
+        b.push_i64(p.railway_spacing_east_west.to_i64())
+        jw_kv_sep(mut b, mut f, "multiUseCorner")
+        b.push_str(if p.multi_use_corner { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "useAvgHeightmap")
+        b.push_str(if p.use_avg_heightmap { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "highwayRequiresTwoCities")
+        b.push_str(if p.highway_requires_two_cities { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "highwayLevelFromCities")
+        b.push_i64(p.highway_level_from_cities_mode.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayDistanceMask")
+        b.push_i64(p.highway_distance_mask.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayMainPerlinScale")
+        b.push_str(fmt_f64(p.highway_mainperlin_scale.to_f64()))
+        jw_kv_sep(mut b, mut f, "highwaySecondaryPerlinScale")
+        b.push_str(fmt_f64(p.highway_secondaryperlin_scale.to_f64()))
+        jw_kv_sep(mut b, mut f, "highwayPerlinFactor")
+        b.push_str(fmt_f64(p.highway_perlin_factor.to_f64()))
+        jw_kv_sep(mut b, mut f, "highwaySupports")
+        b.push_str(if p.highway_supports { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "highwayGenerationMode")
+        j_write_str(mut b, highway_mode_name(p.highway_generation_mode))
+        jw_kv_sep(mut b, mut f, "highwayPlanningCellSize")
+        b.push_i64(p.highway_planning_cell_size.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayHubSampleSpacing")
+        b.push_i64(p.highway_hub_sample_spacing.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayHubMinimumPotential")
+        b.push_str(fmt_f64(p.highway_hub_minimum_potential.to_f64()))
+        jw_kv_sep(mut b, mut f, "highwayHubSearchRadiusCells")
+        b.push_i64(p.highway_hub_search_radius_cells.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayMinimumHubDistance")
+        b.push_i64(p.highway_minimum_hub_distance.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayMaximumHubDistance")
+        b.push_i64(p.highway_maximum_hub_distance.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayMaximumConnectionsPerHub")
+        b.push_i64(p.highway_maximum_connections_per_hub.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayMinimumRouteLength")
+        b.push_i64(p.highway_minimum_route_length.to_i64())
+        jw_kv_sep(mut b, mut f, "highwayRouteCityPenalty")
+        b.push_str(fmt_f64(p.highway_route_city_penalty.to_f64()))
+        jw_kv_sep(mut b, mut f, "highwayNetworkLevel")
+        b.push_i64(p.highway_network_level.to_i64())
+        jw_kv_sep(mut b, mut f, "bedrockLayer")
+        b.push_i64(p.bedrock_layer.to_i64())
+        jw_kv_sep(mut b, mut f, "editMode")
+        b.push_str(if p.editmode { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "generateNether")
+        b.push_str(if p.generate_nether { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "generateSpawners")
+        b.push_str(if p.generate_spawners { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "generateLoot")
+        b.push_str(if p.generate_loot { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "generateLighting")
+        b.push_str(if p.generate_lighting { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "avoidWater")
+        b.push_str(if p.avoid_water { "true" } else { "false" })
+    }
+    b.push_str("\n  }")
+    if !cfirst { b.push_byte(',') }
+    cfirst = false
+    b.push_str("\n  \"cities\": {")
+    {
+        let f: bool = true
+        jw_kv_sep(mut b, mut f, "cityChance")
+        b.push_str(fmt_f64(p.city_chance))
+        jw_kv_sep(mut b, mut f, "citySpawnDistance1")
+        b.push_i64(p.city_spawn_distance1.to_i64())
+        jw_kv_sep(mut b, mut f, "citySpawnDistance2")
+        b.push_i64(p.city_spawn_distance2.to_i64())
+        jw_kv_sep(mut b, mut f, "citySpawnMultiplier1")
+        b.push_str(fmt_f64(p.city_spawn_multiplier1))
+        jw_kv_sep(mut b, mut f, "citySpawnMultiplier2")
+        b.push_str(fmt_f64(p.city_spawn_multiplier2))
+        jw_kv_sep(mut b, mut f, "cityMinRadius")
+        b.push_i64(p.city_minradius.to_i64())
+        jw_kv_sep(mut b, mut f, "cityMaxRadius")
+        b.push_i64(p.city_maxradius.to_i64())
+        jw_kv_sep(mut b, mut f, "cityPerlinScale")
+        b.push_str(fmt_f64(p.city_perlin_scale))
+        jw_kv_sep(mut b, mut f, "cityPerlinOffset")
+        b.push_str(fmt_f64(p.city_perlin_offset))
+        jw_kv_sep(mut b, mut f, "cityPerlinInnerScale")
+        b.push_str(fmt_f64(p.city_perlin_innerscale))
+        jw_kv_sep(mut b, mut f, "cityThreshold")
+        b.push_str(fmt_f64(p.city_threshold.to_f64()))
+        jw_kv_sep(mut b, mut f, "cityStyleThreshold")
+        b.push_str(fmt_f64(p.city_style_threshold.to_f64()))
+        jw_kv_sep(mut b, mut f, "cityStyleAlternative")
+        j_write_str(mut b, p.city_style_alternative)
+        jw_kv_sep(mut b, mut f, "cityAvoidVoid")
+        b.push_str(if p.city_avoid_void { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "cityLevel0Height")
+        b.push_i64(p.city_level0_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel1Height")
+        b.push_i64(p.city_level1_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel2Height")
+        b.push_i64(p.city_level2_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel3Height")
+        b.push_i64(p.city_level3_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel4Height")
+        b.push_i64(p.city_level4_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel5Height")
+        b.push_i64(p.city_level5_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel6Height")
+        b.push_i64(p.city_level6_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityLevel7Height")
+        b.push_i64(p.city_level7_height.to_i64())
+        jw_kv_sep(mut b, mut f, "cityMinHeight")
+        b.push_i64(p.city_minheight.to_i64())
+        jw_kv_sep(mut b, mut f, "cityMaxHeight")
+        b.push_i64(p.city_maxheight.to_i64())
+        jw_kv_sep(mut b, mut f, "oceanCorrectionBorder")
+        b.push_i64(p.ocean_correction_border.to_i64())
+    }
+    b.push_str("\n  }")
+    if !cfirst { b.push_byte(',') }
+    cfirst = false
+    b.push_str("\n  \"cityspheres\": {")
+    {
+        let f: bool = true
+        jw_kv_sep(mut b, mut f, "citySphereFactor")
+        b.push_str(fmt_f64(p.citysphere_factor.to_f64()))
+        jw_kv_sep(mut b, mut f, "citySphereChance")
+        b.push_str(fmt_f64(p.citysphere_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "citySphereClearAbove")
+        b.push_i64(p.citysphere_clearabove.to_i64())
+        jw_kv_sep(mut b, mut f, "citySphereClearAboveUntilAir")
+        b.push_str(if p.citysphere_clearabove_until_air { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "citySphereClearBelow")
+        b.push_i64(p.citysphere_clearbelow.to_i64())
+        jw_kv_sep(mut b, mut f, "citySphereClearBelowUntilAir")
+        b.push_str(if p.citysphere_clearbelow_until_air { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "sphereSurfaceVariation")
+        b.push_str(fmt_f64(p.citysphere_surface_variation.to_f64()))
+        jw_kv_sep(mut b, mut f, "outsideSurfaceVariation")
+        b.push_str(fmt_f64(p.citysphere_outside_surface_variation.to_f64()))
+        jw_kv_sep(mut b, mut f, "monorailChance")
+        b.push_str(fmt_f64(p.citysphere_monorail_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "onlyPredefined")
+        b.push_str(if p.citysphere_only_predefined { "true" } else { "false" })
+        jw_kv_sep(mut b, mut f, "outsideGroundLevel")
+        b.push_i64(p.citysphere_outside_groundlevel.to_i64())
+        jw_kv_sep(mut b, mut f, "outsideProfile")
+        j_write_str(mut b, p.citysphere_outside_profile)
+        jw_kv_sep(mut b, mut f, "monorailOffset")
+        b.push_i64(p.citysphere_monorail_height_offset.to_i64())
+        jw_kv_sep(mut b, mut f, "grid32")
+        b.push_str(if p.citysphere_32grid { "true" } else { "false" })
+    }
+    b.push_str("\n  }")
+    if !cfirst { b.push_byte(',') }
+    cfirst = false
+    b.push_str("\n  \"explosions\": {")
+    {
+        let f: bool = true
+        jw_kv_sep(mut b, mut f, "debrisToNearbyChunkFactor")
+        b.push_i64(p.debris_to_nearbychunk_factor.to_i64())
+        jw_kv_sep(mut b, mut f, "explosionChance")
+        b.push_str(fmt_f64(p.explosion_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "explosionMinRadius")
+        b.push_i64(p.explosion_minradius.to_i64())
+        jw_kv_sep(mut b, mut f, "explosionMaxRadius")
+        b.push_i64(p.explosion_maxradius.to_i64())
+        jw_kv_sep(mut b, mut f, "explosionMinHeight")
+        b.push_i64(p.explosion_minheight.to_i64())
+        jw_kv_sep(mut b, mut f, "explosionMaxHeight")
+        b.push_i64(p.explosion_maxheight.to_i64())
+        jw_kv_sep(mut b, mut f, "miniExplosionChance")
+        b.push_str(fmt_f64(p.mini_explosion_chance.to_f64()))
+        jw_kv_sep(mut b, mut f, "miniExplosionMinRadius")
+        b.push_i64(p.mini_explosion_minradius.to_i64())
+        jw_kv_sep(mut b, mut f, "miniExplosionMaxRadius")
+        b.push_i64(p.mini_explosion_maxradius.to_i64())
+        jw_kv_sep(mut b, mut f, "miniExplosionMinHeight")
+        b.push_i64(p.mini_explosion_minheight.to_i64())
+        jw_kv_sep(mut b, mut f, "miniExplosionMaxHeight")
+        b.push_i64(p.mini_explosion_maxheight.to_i64())
+        jw_kv_sep(mut b, mut f, "explosionsInCitiesOnly")
+        b.push_str(if p.explosions_in_cities_only { "true" } else { "false" })
+    }
+    b.push_str("\n  }")
+    if !cfirst { b.push_byte(',') }
+    cfirst = false
+    b.push_str("\n  \"client\": {")
+    {
+        let f: bool = true
+        jw_kv_sep(mut b, mut f, "horizon")
+        b.push_str(fmt_f64(p.horizon.to_f64()))
+        jw_kv_sep(mut b, mut f, "fogRed")
+        b.push_str(fmt_f64(p.fog_red.to_f64()))
+        jw_kv_sep(mut b, mut f, "fogGreen")
+        b.push_str(fmt_f64(p.fog_green.to_f64()))
+        jw_kv_sep(mut b, mut f, "fogBlue")
+        b.push_str(fmt_f64(p.fog_blue.to_f64()))
+        jw_kv_sep(mut b, mut f, "fogDensity")
+        b.push_str(fmt_f64(p.fog_density.to_f64()))
+    }
+    b.push_str("\n  }")
+    b.push_str("\n}\n")
+    b.to_str() ?? "{}"
+}
+
+priv fn apply_json_cat(mut p: LostCityProfile, doc: JsonDoc, obj: u32, cat: str) {
+    if obj == NONE_U32 { return }
+    let .Some(nd) = doc.nodes.get_view(obj.to_u64()) else { return }
+    if nd.kind != J_OBJ { return }
+    let i: u64 = 0u64
+    while i < nd.count.to_u64() {
+        let k: str = doc.pairs[nd.start.to_u64() + i].key.clone()
+        let vi: u32 = doc.pairs[nd.start.to_u64() + i].val
+        let fk: str = if cat.is_empty() { k } else { "$cat.$k" }
+        let .Some(vn) = doc.nodes.get_view(vi.to_u64()) else {
+            i += 1u64
+            continue
+        }
+        let s: str = ""
+        if vn.kind == J_BOOL { s = if vn.flag { "true" } else { "false" } }
+        else if vn.kind == J_NUM {
+            if vn.flag { s = "${vn.inum}" } else { s = fmt_f64(vn.num) }
+        } else if vn.kind == J_STR { s = vn.text.clone() }
+        else if vn.kind == J_ARR { s = join_csv(j_str_or_list(doc, vi)) }
+        else {
+            i += 1u64
+            continue
+        }
+        let _ = profile_set_str_inner(mut p, fk, s)
+        i += 1u64
+    }
+}
+
+/// Parses a `LostCityProfile` from JSON (supports both categorized and dotted-key objects).
+pub fn profile_from_json(name: str, json: str) -> Option<LostCityProfile> {
+    if json.len() > 131072u64 { return .None }
+    let doc: JsonDoc = json_parse(json)
+    if doc.root == NONE_U32 { return .None }
+    let .Some(rn) = doc.nodes.get_view(doc.root.to_u64()) else { return .None }
+    if rn.kind != J_OBJ { return .None }
+    let p: LostCityProfile = profile_default(name, false)
+    if j_bool(doc, j_field(doc, doc.root, "public")) is .Some(pub_flag) {
+        p.is_public = pub_flag
+    }
+    apply_json_cat(mut p, doc, j_field(doc, doc.root, "lostcity"), "lostcity")
+    apply_json_cat(mut p, doc, j_field(doc, doc.root, "cities"), "cities")
+    apply_json_cat(mut p, doc, j_field(doc, doc.root, "cityspheres"), "cityspheres")
+    apply_json_cat(mut p, doc, j_field(doc, doc.root, "explosions"), "explosions")
+    apply_json_cat(mut p, doc, j_field(doc, doc.root, "client"), "client")
+    apply_json_cat(mut p, doc, doc.root, "")
+    if !profile_validate(p).is_empty() { return .None }
+    .Some(move p)
+}
+
+/// Registry of all 17 built-in profiles plus optional `customized` / user profiles.
+pub struct ProfileRegistry {
+    /// Stored profiles in stable registration order.
+    pub items: Vec<LostCityProfile>
+}
+
+/// Builds the 17 exact upstream `26.4-13.0.1` standard profiles (15 public + 2 private).
+pub fn profiles_standard() -> ProfileRegistry {
+    let items: Vec<LostCityProfile> = Vec.with_capacity<LostCityProfile>(20u64)
+
+    // 1. default
+    let p: LostCityProfile = profile_default("default", true)
+    p.icon_file = "textures/gui/icon_default.png"
+    items.push(move p)
+
+    // 2. ancient
+    let p2: LostCityProfile = profile_default("ancient", true)
+    p2.description = "Ancient jungle city, vines and leafs, ruined buildings"
+    p2.icon_file = "textures/gui/icon_ancient.png"
+    p2.thickness_of_random_leafblocks = 6i32
+    p2.chance_of_random_leafblocks = 0.05f32
+    p2.vine_chance = 0.1f32
+    p2.explosion_chance = 0.0f32
+    p2.mini_explosion_chance = 0.0f32
+    p2.rubblelayer = true
+    p2.rubble_dirt_scale = 2.0f32
+    p2.rubble_leave_scale = 2.0f32
+    p2.ruin_chance = 0.9f32
+    p2.ruin_minlevel_percent = 0.0f32
+    p2.ruin_maxlevel_percent = 0.9f32
+    items.push(move p2)
+
+    // 3. atlantis
+    let p3: LostCityProfile = profile_default("atlantis", true)
+    p3.description = "Drowned cities, raised waterlevel (to 89)"
+    p3.warning = "Preferably use this in combination with a raised-sea-level world"
+    p3.icon_file = "textures/gui/icon_atlantis.png"
+    p3.sealevel = 89i32
+    p3.ruin_chance = 0.1f32
+    items.push(move p3)
+
+    // 4. biosphere
+    let p4: LostCityProfile = profile_default("biosphere", true)
+    p4.description = "Jungles in big glass bubbles on a barren landscape"
+    p4.warning = "Glass domes enclose cities with a ruined wasteland outside"
+    p4.icon_file = "textures/gui/icon_biosphere.png"
+    p4.landscape_type = .Spheres
+    p4.horizon = 30.0f32
+    p4.citysphere_monorail_chance = 0.0f32
+    p4.citysphere_outside_profile = "bio_wasteland"
+    p4.citysphere_outside_surface_variation = 0.5f32
+    p4.spawn_sphere = "<in>"
+    p4.explosion_chance = 0.0f32
+    p4.mini_explosion_chance = 0.01f32
+    p4.mini_explosion_minheight = 60i32
+    p4.mini_explosion_maxheight = 75i32
+    p4.mini_explosion_minradius = 5i32
+    p4.mini_explosion_maxradius = 10i32
+    p4.railways_can_end = true
+    p4.railways_enabled = false
+    p4.railway_stations_enabled = false
+    p4.highway_distance_mask = 0i32
+    p4.ruin_chance = 0.7f32
+    p4.ruin_minlevel_percent = 0.3f32
+    p4.ruin_maxlevel_percent = 0.8f32
+    p4.rubblelayer = false
+    p4.citysphere_chance = 0.5f32
+    p4.citysphere_clearabove = 30i32
+    p4.city_chance = 0.8f64
+    p4.city_minradius = 50i32
+    p4.city_maxradius = 65i32
+    p4.city_threshold = 0.05f32
+    p4.city_level0_height = 60i32
+    p4.city_level1_height = 66i32
+    p4.city_level2_height = 72i32
+    p4.city_level3_height = 78i32
+    p4.city_level4_height = 86i32
+    p4.city_level5_height = 94i32
+    p4.city_level6_height = 100i32
+    p4.city_level7_height = 108i32
+    p4.building_chance = 0.3f32
+    p4.generate_lighting = true
+    items.push(move p4)
+
+    // 5. biosphere_caves
+    let p5: LostCityProfile = profile_default("biosphere_caves", true)
+    p5.description = "Spheres in large caverns"
+    p5.warning = "Designed for cavern-style terrain"
+    p5.icon_file = "textures/gui/icon_cavespheres.png"
+    p5.landscape_type = .CavernSpheres
+    p5.horizon = 30.0f32
+    p5.citysphere_monorail_chance = 0.0f32
+    p5.citysphere_outside_profile = "cavern"
+    p5.citysphere_outside_surface_variation = 0.5f32
+    p5.spawn_sphere = "<in>"
+    p5.explosion_chance = 0.0f32
+    p5.mini_explosion_chance = 0.01f32
+    p5.mini_explosion_minheight = 60i32
+    p5.mini_explosion_maxheight = 75i32
+    p5.mini_explosion_minradius = 5i32
+    p5.mini_explosion_maxradius = 10i32
+    p5.railways_can_end = true
+    p5.railways_enabled = false
+    p5.railway_stations_enabled = false
+    p5.highway_distance_mask = 0i32
+    p5.ruin_chance = 0.7f32
+    p5.ruin_minlevel_percent = 0.3f32
+    p5.ruin_maxlevel_percent = 0.8f32
+    p5.rubblelayer = false
+    p5.citysphere_chance = 0.5f32
+    p5.citysphere_clearabove = 30i32
+    p5.city_chance = 0.9f64
+    p5.city_minradius = 50i32
+    p5.city_maxradius = 65i32
+    p5.city_threshold = 0.05f32
+    p5.city_level0_height = 60i32
+    p5.city_level1_height = 66i32
+    p5.city_level2_height = 72i32
+    p5.city_level3_height = 78i32
+    p5.city_level4_height = 86i32
+    p5.city_level5_height = 94i32
+    p5.city_level6_height = 100i32
+    p5.city_level7_height = 108i32
+    p5.building_chance = 0.3f32
+    p5.generate_lighting = true
+    items.push(move p5)
+
+    // 6. cavern
+    let p6: LostCityProfile = profile_default("cavern", true)
+    p6.description = "This profile is meant for a cavern type world. There are lights in the building but the outside is very dark."
+    p6.extra_description = "This is very hard. It is recommended you enable a bonus chest!"
+    p6.warning = "Designed for cavern-style terrain"
+    p6.icon_file = "textures/gui/icon_cavern.png"
+    p6.landscape_type = .Cavern
+    p6.horizon = 128.0f32
+    p6.fog_red = 0.0f32
+    p6.fog_green = 0.0f32
+    p6.fog_blue = 0.0f32
+    p6.fog_density = 0.02f32
+    p6.explosion_chance = 0.0f32
+    p6.mini_explosion_chance = 0.0f32
+    p6.generate_lighting = true
+    p6.railways_enabled = false
+    p6.groundlevel = 40i32
+    p6.city_minheight = 40i32
+    p6.sealevel = 32i32
+    p6.city_level0_height = 44i32
+    p6.city_level1_height = 52i32
+    p6.city_level2_height = 60i32
+    p6.city_level3_height = 68i32
+    p6.city_level4_height = 76i32
+    p6.city_level5_height = 82i32
+    p6.city_level6_height = 90i32
+    p6.city_level7_height = 98i32
+    items.push(move p6)
+
+    // 7. floating
+    let p7: LostCityProfile = profile_default("floating", true)
+    p7.description = "Cities on floating islands"
+    p7.extra_description = "Sculpted undersides, no highway supports or railways"
+    p7.warning = "Designed for floating-island terrain"
+    p7.icon_file = "textures/gui/icon_floating.png"
+    p7.city_chance = 0.03f64
+    p7.landscape_type = .Floating
+    p7.horizon = 0.0f32
+    p7.highway_supports = false
+    p7.building_maxcellars = 1i32
+    p7.railways_can_end = true
+    p7.railways_enabled = false
+    p7.railway_stations_enabled = false
+    p7.highway_distance_mask = 15i32
+    p7.groundlevel = 50i32
+    p7.city_level0_height = 50i32
+    p7.city_level1_height = 56i32
+    p7.city_level2_height = 62i32
+    p7.city_level3_height = 68i32
+    p7.city_level4_height = 76i32
+    p7.city_level5_height = 84i32
+    p7.city_level6_height = 92i32
+    p7.city_level7_height = 100i32
+    items.push(move p7)
+
+    // 8. largecities
+    let p8: LostCityProfile = profile_default("largecities", true)
+    p8.description = "Large Perlin-noise cities with border suburbs and lighting"
+    p8.icon_file = "textures/gui/icon_default.png"
+    p8.city_chance = -1.0f64
+    p8.city_perlin_scale = 7.0f64
+    p8.city_perlin_offset = 0.2f64
+    p8.city_perlin_innerscale = 0.1f64
+    p8.city_threshold = 0.1f32
+    p8.city_style_threshold = 0.4f32
+    p8.city_style_alternative = "citystyle_border"
+    p8.generate_lighting = true
+    p8.building_maxfloors = 9i32
+    p8.building_maxfloors_chance = 7i32
+    p8.building_chance = 0.4f32
+    items.push(move p8)
+
+    // 9. nodamage
+    let p9: LostCityProfile = profile_default("nodamage", true)
+    p9.description = "Like default but no explosion damage"
+    p9.extra_description = "Ruins and rubble are disabled"
+    p9.icon_file = "textures/gui/icon_nodamage.png"
+    p9.explosion_chance = 0.0f32
+    p9.mini_explosion_chance = 0.0f32
+    p9.ruin_chance = 0.0f32
+    p9.rubblelayer = false
+    items.push(move p9)
+
+    // 10. onlycities
+    let p10: LostCityProfile = profile_default("onlycities", true)
+    p10.description = "The entire world is a city"
+    p10.icon_file = "textures/gui/icon_onlycities.png"
+    p10.city_chance = 0.2f64
+    p10.city_maxradius = 256i32
+    items.push(move p10)
+
+    // 11. rarecities
+    let p11: LostCityProfile = profile_default("rarecities", true)
+    p11.description = "Cities are rare"
+    p11.icon_file = "textures/gui/icon_rarecities.png"
+    p11.city_chance = 0.001f64
+    p11.ruin_chance = 0.0f32
+    p11.highway_requires_two_cities = false
+    p11.railways_can_end = true
+    items.push(move p11)
+
+    // 12. safe
+    let p12: LostCityProfile = profile_default("safe", true)
+    p12.description = "Safe mode: no spawners, lighting but no loot"
+    p12.icon_file = "textures/gui/icon_safe.png"
+    p12.generate_spawners = false
+    p12.generate_lighting = true
+    p12.generate_loot = false
+    items.push(move p12)
+
+    // 13. space
+    let p13: LostCityProfile = profile_default("space", true)
+    p13.description = "Cities in floating glass bubbles"
+    p13.extra_description = "Connected by monorails, no supports or railways"
+    p13.warning = "Designed for void/sphere terrain"
+    p13.icon_file = "textures/gui/icon_space.png"
+    p13.landscape_type = .Space
+    p13.citysphere_outside_profile = "void_outside"
+    p13.spawn_sphere = "<in>"
+    p13.horizon = 0.0f32
+    p13.citysphere_chance = 0.9f32
+    p13.citysphere_clearabove = 8i32
+    p13.citysphere_clearabove_until_air = true
+    p13.citysphere_clearbelow = 8i32
+    p13.citysphere_clearbelow_until_air = true
+    p13.railways_can_end = true
+    p13.railways_enabled = false
+    p13.railway_stations_enabled = false
+    p13.highway_distance_mask = 0i32
+    p13.bridge_supports = false
+    p13.highway_supports = false
+    p13.rubblelayer = false
+    p13.groundlevel = 71i32
+    p13.explosion_chance = 0.0001f32
+    p13.mini_explosion_chance = 0.001f32
+    p13.city_chance = 0.7f64
+    p13.city_maxradius = 90i32
+    p13.city_threshold = 0.05f32
+    p13.city_level0_height = 60i32
+    p13.city_level1_height = 66i32
+    p13.city_level2_height = 72i32
+    p13.city_level3_height = 78i32
+    p13.city_level4_height = 86i32
+    p13.city_level5_height = 94i32
+    p13.city_level6_height = 100i32
+    p13.city_level7_height = 108i32
+    p13.building_chance = 0.3f32
+    p13.generate_lighting = true
+    items.push(move p13)
+
+    // 14. tallbuildings
+    let p14: LostCityProfile = profile_default("tallbuildings", true)
+    p14.description = "Very tall buildings (performance heavy)"
+    p14.icon_file = "textures/gui/icon_tallbuildings.png"
+    p14.building_minfloors = 4i32
+    p14.building_minfloors_chance = 8i32
+    p14.building_maxfloors_chance = 15i32
+    p14.building_maxfloors = 19i32
+    p14.debris_to_nearbychunk_factor = 175i32
+    p14.explosion_chance = 0.006f32
+    p14.explosion_maxheight = 256i32
+    p14.explosion_maxradius = 60i32
+    p14.explosion_minheight = 130i32
+    p14.mini_explosion_chance = 0.09f32
+    p14.mini_explosion_maxheight = 256i32
+    p14.mini_explosion_maxradius = 14i32
+    p14.mini_explosion_minradius = 3i32
+    p14.ruin_chance = 0.01f32
+    items.push(move p14)
+
+    // 15. wasteland
+    let p15: LostCityProfile = profile_default("wasteland", true)
+    p15.description = "Wasteland, no water, bare land"
+    p15.icon_file = "textures/gui/icon_wasteland.png"
+    p15.vine_chance = 0.003f32
+    p15.chance_of_random_leafblocks = 0.01f32
+    p15.rubblelayer = true
+    p15.rubble_dirt_scale = 2.0f32
+    p15.rubble_leave_scale = 0.0f32
+    p15.ruin_chance = 0.5f32
+    p15.ruin_minlevel_percent = 0.5f32
+    p15.ruin_maxlevel_percent = 0.9f32
+    p15.avoid_water = true
+    p15.avoid_foliage = true
+    items.push(move p15)
+
+    // 16. bio_wasteland (private)
+    let p16: LostCityProfile = profile_default("bio_wasteland", false)
+    p16.description = "Private wasteland for biospheres"
+    p16.groundlevel = 71i32
+    p16.avoid_water = true
+    p16.city_chance = 0.008f64
+    p16.city_minradius = 30i32
+    p16.city_maxradius = 80i32
+    p16.vine_chance = 0.0f32
+    p16.chance_of_random_leafblocks = 0.0f32
+    p16.rubblelayer = true
+    p16.rubble_dirt_scale = 2.0f32
+    p16.rubble_leave_scale = 0.0f32
+    p16.building_maxcellars = 1i32
+    p16.ruin_chance = 1.0f32
+    p16.ruin_minlevel_percent = 0.1f32
+    p16.ruin_maxlevel_percent = 0.4f32
+    p16.avoid_foliage = true
+    items.push(move p16)
+
+    // 17. void_outside (private)
+    let p17: LostCityProfile = profile_default("void_outside", false)
+    p17.description = "Private wasteland for space"
+    p17.groundlevel = 71i32
+    p17.avoid_water = true
+    p17.city_chance = 0.0f64
+    p17.city_minradius = 30i32
+    p17.city_maxradius = 80i32
+    p17.vine_chance = 0.0f32
+    p17.railway_stations_enabled = false
+    p17.railways_enabled = false
+    p17.highway_distance_mask = 0i32
+    p17.bridge_supports = false
+    p17.highway_supports = false
+    p17.chance_of_random_leafblocks = 0.0f32
+    p17.rubblelayer = true
+    p17.rubble_dirt_scale = 2.0f32
+    p17.rubble_leave_scale = 0.0f32
+    p17.building_maxcellars = 1i32
+    p17.ruin_chance = 1.0f32
+    p17.ruin_minlevel_percent = 0.1f32
+    p17.ruin_maxlevel_percent = 0.4f32
+    p17.avoid_foliage = true
+    items.push(move p17)
+
+    ProfileRegistry { items: move items }
+}
+
+/// Finds a profile by name, returning a cloned copy if present.
+pub fn profiles_get(reg: ProfileRegistry, name: str) -> Option<LostCityProfile> {
+    let i: u64 = 0u64
+    while i < reg.items.len() {
+        if reg.items[i].name == name {
+            return .Some(profile_clone(reg.items[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts or replaces a profile by name in `reg`.
+pub fn profiles_put(mut reg: ProfileRegistry, move p: LostCityProfile) {
+    let i: u64 = 0u64
+    while i < reg.items.len() {
+        if reg.items[i].name == p.name {
+            reg.items[i] = move p
+            return
+        }
+        i += 1u64
+    }
+    reg.items.push(move p)
+}
+
+/// Returns ordered names of all public profiles (with `"default"` first) plus `"customized"` if present.
+pub fn profiles_public_names(reg: ProfileRegistry) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < reg.items.len() {
+        if reg.items[i].is_public || reg.items[i].name == "customized" {
+            out.push(reg.items[i].name.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Common + server configuration matching all upstream `setup/Config.java` options.
+pub struct ModConfig {
+    /// Dimension-to-profile mappings (`"<dim>=<profile>"`).
+    pub dimension_profiles: Vec<str>
+    /// Use optimized heightmap sampling when host supports it.
+    pub optimized_heightmap: bool
+    /// Chunk grid size for heightmap sampling (`1..=100`, default `3`).
+    pub height_sample_size: i32
+    /// Block ID required under both halves of a teleporter bed.
+    pub special_bed_block: str
+    /// Overworld profile name (empty = disabled unless set in world save or GUI).
+    pub selected_profile: str
+    /// Serialized JSON for the `customized` profile.
+    pub selected_custom_json: str
+    /// Maximum deferred `GlobalTodo` tasks executed per server tick.
+    pub todo_queue_size: i32
+    /// Grow placed park/part saplings into trees in `GlobalTodo`.
+    pub force_sapling_growth: bool
+    /// Cache eviction interval in seconds (`1..=86400`).
+    pub cache_cleanup_seconds: i32
+    /// Structure IDs to avoid when generating cities.
+    pub avoid_structures: Vec<str>
+    /// Also avoid chunks adjacent to avoided structures.
+    pub avoid_structures_adjacent: bool
+    /// Avoid chunks containing villages.
+    pub avoid_villages: bool
+    /// Also avoid chunks adjacent to villages.
+    pub avoid_villages_adjacent: bool
+    /// Avoid flattening terrain around avoided structures.
+    pub avoid_flattening: bool
+}
+
+/// Returns default `ModConfig` matching upstream `Config.java`.
+pub fn mod_config_default() -> ModConfig {
+    let dp: Vec<str> = Vec.new<str>()
+    dp.push("lostcities:lostcity=biosphere")
+    let av: Vec<str> = Vec.new<str>()
+    av.push("minecraft:mansion")
+    av.push("minecraft:jungle_pyramid")
+    av.push("minecraft:desert_pyramid")
+    av.push("minecraft:igloo")
+    av.push("minecraft:swamp_hut")
+    av.push("minecraft:pillager_outpost")
+    ModConfig {
+        dimension_profiles: move dp,
+        optimized_heightmap: false,
+        height_sample_size: 3i32,
+        special_bed_block: "minecraft:diamond_block",
+        selected_profile: "",
+        selected_custom_json: "",
+        todo_queue_size: 20i32,
+        force_sapling_growth: true,
+        cache_cleanup_seconds: 300i32,
+        avoid_structures: move av,
+        avoid_structures_adjacent: false,
+        avoid_villages: true,
+        avoid_villages_adjacent: false,
+        avoid_flattening: true,
+    }
+}
+
+/// Clones a `ModConfig`.
+pub fn mod_config_clone(c: ModConfig) -> ModConfig {
+    ModConfig {
+        dimension_profiles: clone_str_vec(c.dimension_profiles),
+        optimized_heightmap: c.optimized_heightmap,
+        height_sample_size: c.height_sample_size,
+        special_bed_block: c.special_bed_block.clone(),
+        selected_profile: c.selected_profile.clone(),
+        selected_custom_json: c.selected_custom_json.clone(),
+        todo_queue_size: c.todo_queue_size,
+        force_sapling_growth: c.force_sapling_growth,
+        cache_cleanup_seconds: c.cache_cleanup_seconds,
+        avoid_structures: clone_str_vec(c.avoid_structures),
+        avoid_structures_adjacent: c.avoid_structures_adjacent,
+        avoid_villages: c.avoid_villages,
+        avoid_villages_adjacent: c.avoid_villages_adjacent,
+        avoid_flattening: c.avoid_flattening,
+    }
+}
+
+/// Loads `ModConfig` from Marrow `Save.cfg_get` (with safe clamping).
+pub fn mod_config_load() -> ModConfig needs { marrow.Save } {
+    let c: ModConfig = mod_config_default()
+    let dp_raw: str = marrow.Save.cfg_get("dimensionsWithProfiles", "lostcities:lostcity=biosphere")
+    c.dimension_profiles = split_csv(dp_raw)
+    c.optimized_heightmap = parse_bool_strict(marrow.Save.cfg_get("optimizedHeightmap", "false")) ?? false
+    let err: str = ""
+    c.height_sample_size = parse_i32_range(marrow.Save.cfg_get("heightSampleSize", "3"), 1i32, 100i32, mut err) ?? 3i32
+    let bed: str = marrow.Save.cfg_get("specialBedBlock", "minecraft:diamond_block").trim()
+    if !bed.is_empty() { c.special_bed_block = move bed }
+    c.selected_profile = marrow.Save.cfg_get("selectedProfile", "").trim()
+    c.selected_custom_json = marrow.Save.cfg_get("selectedCustomJson", "")
+    c.todo_queue_size = parse_i32_range(marrow.Save.cfg_get("todoQueueSize", "20"), 1i32, 100000i32, mut err) ?? 20i32
+    c.force_sapling_growth = parse_bool_strict(marrow.Save.cfg_get("forceSaplingGrowth", "true")) ?? true
+    c.cache_cleanup_seconds = parse_i32_range(marrow.Save.cfg_get("cacheCleanupSeconds", "300"), 1i32, 86400i32, mut err) ?? 300i32
+    let av_raw: str = marrow.Save.cfg_get("avoidStructures", "minecraft:mansion,minecraft:jungle_pyramid,minecraft:desert_pyramid,minecraft:igloo,minecraft:swamp_hut,minecraft:pillager_outpost")
+    c.avoid_structures = split_csv(av_raw)
+    c.avoid_structures_adjacent = parse_bool_strict(marrow.Save.cfg_get("avoidStructuresAdjacent", "false")) ?? false
+    c.avoid_villages = parse_bool_strict(marrow.Save.cfg_get("avoidVillages", "true")) ?? true
+    c.avoid_villages_adjacent = parse_bool_strict(marrow.Save.cfg_get("avoidVillagesAdjacent", "false")) ?? false
+    c.avoid_flattening = parse_bool_strict(marrow.Save.cfg_get("avoidFlattening", "true")) ?? true
+    c
+}
+
+/// Resolves the configured profile name for `dim_id` given world-saved overrides.
+pub fn resolve_dim_profile_name(
+    cfg: ModConfig,
+    reg: ProfileRegistry,
+    dim_id: str,
+    saved_profile: str,
+    client_profile: str,
+) -> str {
+    let ow: str = if !saved_profile.is_empty() {
+        saved_profile.clone()
+    } else if !client_profile.is_empty() {
+        client_profile.clone()
+    } else {
+        cfg.selected_profile.clone()
+    }
+    if dim_id == "minecraft:overworld" {
+        if !ow.is_empty() && profiles_get(reg, ow).is_some() {
+            return ow
+        }
+    }
+    let i: u64 = 0u64
+    while i < cfg.dimension_profiles.len() {
+        let entry: str = cfg.dimension_profiles[i].trim()
+        let eq_opt: Option<u64> = try { .Some(entry.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_opt is .Some(eq) {
+            let dk: str = entry[0u64..eq].trim()
+            let pn: str = entry[eq + 1u64..entry.len()].trim()
+            if dk == dim_id && profiles_get(reg, pn).is_some() {
+                return pn
+            }
+        }
+        i += 1u64
+    }
+    if dim_id == "minecraft:the_nether" && !ow.is_empty() {
+        if profiles_get(reg, ow) is .Some(owp) {
+            if owp.generate_nether {
+                return "cavern"
+            }
+        }
+    }
+    ""
+}

@@ -1,0 +1,308 @@
+namespace lostcities
+
+// Complete `/lostcities` (alias `/lost`) command parser, permission table,
+// edit-mode part snapshot/export helpers, and server-side executor.
+
+/// Parsed `/lostcities` command.
+pub enum LcCmd {
+    /// Not a `/lostcities` or `/lost` command.
+    NotOurs,
+    /// Unknown or malformed subcommand (carries usage hint).
+    BadUsage { msg: str },
+    /// `/lostcities debug` (perm 0).
+    Debug,
+    /// `/lostcities stats` (perm 0).
+    Stats,
+    /// `/lostcities map` (perm 0).
+    Map,
+    /// `/lostcities config` (perm 0, opens `GuiLCConfig` on sender's client).
+    Config,
+    /// `/lostcities profile [name]` (perm 2).
+    Profile { name: str },
+    /// `/lostcities saveprofile <name>` (perm 2).
+    SaveProfile { name: str },
+    /// `/lostcities createbuilding <name> [floors] [cellars] [x y z]` (perm 3).
+    CreateBuilding { name: str, floors: i32, cellars: i32, has_pos: bool, x: i32, y: i32, z: i32 },
+    /// `/lostcities createpart <name> [x y z]` (perm 3).
+    CreatePart { name: str, has_pos: bool, x: i32, y: i32, z: i32 },
+    /// `/lostcities locate <building>` (perm 3).
+    Locate { name: str },
+    /// `/lostcities locatepart <part>` (perm 3).
+    LocatePart { name: str },
+    /// `/lostcities editpart` (perm 3).
+    EditPart,
+    /// `/lostcities resumeedit` (perm 3).
+    ResumeEdit,
+    /// `/lostcities listparts` (perm 3).
+    ListParts,
+    /// `/lostcities exportpart <name>` (perm 3).
+    ExportPart { name: str },
+    /// `/lostcities update` (perm 1).
+    Update,
+    /// `/lostcities refreshworld` (perm 1).
+    RefreshWorld,
+    /// `/lostcities revert` (perm 1).
+    Revert,
+    /// `/lostcities palette <sub...>` (perm 1).
+    Palette { sub: str, rest: str },
+}
+
+/// Active in-world part editing session (for `/lostcities editpart` / `resumeedit` / `exportpart`).
+pub struct EditSession {
+    /// Whether an edit session is active.
+    pub active: bool
+    /// Dimension ID.
+    pub dim: i32
+    /// Origin world X (chunk-aligned).
+    pub ox: i32
+    /// Origin world Y (bottom slice).
+    pub oy: i32
+    /// Origin world Z (chunk-aligned).
+    pub oz: i32
+    /// Slice count (default `6`).
+    pub y_size: i32
+    /// Part ID being edited.
+    pub part_id: str
+}
+
+/// Returns an inactive `EditSession`.
+pub fn edit_session_empty() -> EditSession {
+    EditSession { active: false, dim: 0i32, ox: 0i32, oy: 71i32, oz: 0i32, y_size: 6i32, part_id: "" }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+        let st: u64 = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1u64 }
+        if i > st { out.push(s[st..i].clone()) }
+    }
+    out
+}
+
+priv fn parse_coord_tok(tok: str, base: i32) -> Option<i32> {
+    if tok == "~" { return .Some(base) }
+    if tok.starts_with("~") {
+        let rem: str = tok[1u64..tok.len()].clone()
+        let v: Option<i64> = try { .Some(std.num.parse_i64(rem)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if v is .Some(d) { return .Some(base + d.to_i32()) }
+        return .None
+    }
+    let v: Option<i64> = try { .Some(std.num.parse_i64(tok)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if v is .Some(iv) {
+        if iv >= -30000000i64 && iv <= 30000000i64 { return .Some(iv.to_i32()) }
+    }
+    .None
+}
+
+/// Parses a raw command line (with or without leading `/`) into `LcCmd`.
+pub fn parse_lc_command(raw: str, px: i32, py: i32, pz: i32) -> LcCmd {
+    let t: str = raw.trim()
+    if t.starts_with("/") { t = t[1u64..t.len()].clone() }
+    let toks: Vec<str> = split_ws(t)
+    if toks.is_empty() { return .NotOurs }
+    if toks[0u64] != "lostcities" && toks[0u64] != "lost" { return .NotOurs }
+    if toks.len() < 2u64 {
+        return .BadUsage { msg: "Usage: /lostcities <debug|stats|map|config|profile|saveprofile|locate|locatepart|createpart|createbuilding|listparts|editpart|resumeedit|exportpart|update|refreshworld|revert|palette>" }
+    }
+    let sub: str = toks[1u64].clone()
+    if sub == "debug" { return .Debug }
+    if sub == "stats" { return .Stats }
+    if sub == "map" { return .Map }
+    if sub == "config" { return .Config }
+    if sub == "profile" {
+        let nm: str = if toks.len() >= 3u64 { toks[2u64].clone() } else { "" }
+        return .Profile { name: move nm }
+    }
+    if sub == "saveprofile" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities saveprofile <name>" } }
+        return .SaveProfile { name: toks[2u64].clone() }
+    }
+    if sub == "locate" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities locate <building>" } }
+        return .Locate { name: toks[2u64].clone() }
+    }
+    if sub == "locatepart" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities locatepart <part>" } }
+        return .LocatePart { name: toks[2u64].clone() }
+    }
+    if sub == "createpart" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities createpart <part> [x y z]" } }
+        if toks.len() >= 6u64 {
+            let .Some(x) = parse_coord_tok(toks[3u64], px) else { return .BadUsage { msg: "Invalid X coordinate" } }
+            let .Some(y) = parse_coord_tok(toks[4u64], py) else { return .BadUsage { msg: "Invalid Y coordinate" } }
+            let .Some(z) = parse_coord_tok(toks[5u64], pz) else { return .BadUsage { msg: "Invalid Z coordinate" } }
+            return .CreatePart { name: toks[2u64].clone(), has_pos: true, x, y, z }
+        }
+        return .CreatePart { name: toks[2u64].clone(), has_pos: false, x: px, y: py, z: pz }
+    }
+    if sub == "createbuilding" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities createbuilding <building> [floors] [cellars] [x y z]" } }
+        let fl: i32 = if toks.len() >= 4u64 { clamp_i32(parse_coord_tok(toks[3u64], 3i32) ?? 3i32, 1i32, 20i32) } else { 3i32 }
+        let cl: i32 = if toks.len() >= 5u64 { clamp_i32(parse_coord_tok(toks[4u64], 0i32) ?? 0i32, 0i32, 10i32) } else { 0i32 }
+        if toks.len() >= 8u64 {
+            let .Some(x) = parse_coord_tok(toks[5u64], px) else { return .BadUsage { msg: "Invalid X coordinate" } }
+            let .Some(y) = parse_coord_tok(toks[6u64], py) else { return .BadUsage { msg: "Invalid Y coordinate" } }
+            let .Some(z) = parse_coord_tok(toks[7u64], pz) else { return .BadUsage { msg: "Invalid Z coordinate" } }
+            return .CreateBuilding { name: toks[2u64].clone(), floors: fl, cellars: cl, has_pos: true, x, y, z }
+        }
+        return .CreateBuilding { name: toks[2u64].clone(), floors: fl, cellars: cl, has_pos: false, x: px, y: py, z: pz }
+    }
+    if sub == "editpart" { return .EditPart }
+    if sub == "resumeedit" { return .ResumeEdit }
+    if sub == "listparts" { return .ListParts }
+    if sub == "exportpart" {
+        if toks.len() < 3u64 { return .BadUsage { msg: "Usage: /lostcities exportpart <name>" } }
+        return .ExportPart { name: toks[2u64].clone() }
+    }
+    if sub == "update" { return .Update }
+    if sub == "refreshworld" { return .RefreshWorld }
+    if sub == "revert" { return .Revert }
+    if sub == "palette" {
+        let ps: str = if toks.len() >= 3u64 { toks[2u64].clone() } else { "inspect" }
+        let rest: str = ""
+        let i: u64 = 3u64
+        while i < toks.len() {
+            if i > 3u64 { rest.push(" ") }
+            rest.push(toks[i])
+            i += 1u64
+        }
+        return .Palette { sub: move ps, rest: move rest }
+    }
+    .BadUsage { msg: "Unknown subcommand '$sub'" }
+}
+
+/// Returns the minimum Minecraft operator permission level (`0..=4`) required for `cmd`.
+@budget(max_heap_allocs: 0)
+pub fn lc_cmd_perm(cmd: LcCmd) -> u8 {
+    match cmd {
+        .Debug => 0u8,
+        .Stats => 0u8,
+        .Map => 0u8,
+        .Config => 0u8,
+        .BadUsage { .. } => 0u8,
+        .NotOurs => 0u8,
+        .Update => 1u8,
+        .RefreshWorld => 1u8,
+        .Revert => 1u8,
+        .Palette { .. } => 1u8,
+        .Profile { .. } => 2u8,
+        .SaveProfile { .. } => 2u8,
+        _ => 3u8,
+    }
+}
+
+/// Serializes a `16 x y_size x 16` live world region into a Lost Cities `BuildingPart` JSON string.
+pub fn export_part_json_live(dim: i32, ox: i32, oy: i32, oz: i32, y_size: i32) -> str needs { marrow.WorldRead } {
+    let ys: i32 = clamp_i32(y_size, 1i32, 16i32)
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@$%&*+-=:.!?<>^_~|"
+    let pal_states: Vec<u32> = Vec.new<u32>()
+    let pal_names: Vec<str> = Vec.new<str>()
+    let pal_chars: Vec<u8> = Vec.new<u8>()
+    let slices: Vec<str> = Vec.with_capacity<str>((ys * 16i32).to_u64())
+    let nbuf: [u8; 256] = [0u8; 256]
+    let y: i32 = 0i32
+    while y < ys {
+        let z: i32 = 0i32
+        while z < 16i32 {
+            let row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+            let x: i32 = 0i32
+            while x < 16i32 {
+                let sid: u32 = marrow.WorldRead.get_block(dim, ox + x, oy + y, oz + z)
+                let ch: u8 = ' '
+                if sid != 0u32 {
+                    let found: bool = false
+                    let i: u64 = 0u64
+                    while i < pal_states.len() {
+                        if pal_states[i] == sid {
+                            ch = pal_chars[i]
+                            found = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    if !found && pal_states.len() < alphabet.len() {
+                        let ln: i64 = marrow.WorldRead.block_state_name(sid, mut nbuf)
+                        let nm: str = if ln > 0i64 && ln <= 256i64 { std.text.from_utf8_slice(nbuf[0u64..ln.to_u64()]) ?? "minecraft:air" } else { "minecraft:air" }
+                        if nm != "minecraft:air" {
+                            ch = alphabet.byte(pal_states.len())
+                            pal_states.push(sid)
+                            pal_names.push(move nm)
+                            pal_chars.push(ch)
+                        }
+                    }
+                }
+                row.push_byte(ch)
+                x += 1i32
+            }
+            slices.push(row.to_str() ?? "                ")
+            z += 1i32
+        }
+        y += 1i32
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\n  \"xsize\": 16,\n  \"zsize\": 16,\n  \"palette\": [")
+    let i: u64 = 0u64
+    while i < pal_names.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("\n    { \"char\": ")
+        let cs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        cs.push_byte(pal_chars[i])
+        j_write_str(mut out, cs.to_str() ?? "?")
+        out.push_str(", \"block\": ")
+        j_write_str(mut out, pal_names[i])
+        out.push_str(" }")
+        i += 1u64
+    }
+    out.push_str("\n  ],\n  \"slices\": [")
+    y = 0i32
+    while y < ys {
+        if y > 0i32 { out.push_byte(',') }
+        out.push_str("\n    [")
+        let z: i32 = 0i32
+        while z < 16i32 {
+            if z > 0i32 { out.push_byte(',') }
+            out.push_str("\n      ")
+            j_write_str(mut out, slices[(y * 16i32 + z).to_u64()])
+            z += 1i32
+        }
+        out.push_str("\n    ]")
+        y += 1i32
+    }
+    out.push_str("\n  ]\n}\n")
+    out.to_str() ?? "{}"
+}
+
+/// Renders a compact ASCII city map (`21x11` chunks centered on `(cx, cz)`) for `/lostcities map`.
+pub fn build_ascii_map(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity<str>(11u64)
+    let dz: i32 = -5i32
+    while dz <= 5i32 {
+        let row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        let dx: i32 = -10i32
+        while dx <= 10i32 {
+            if dx == 0i32 && dz == 0i32 {
+                row.push_byte('@')
+            } else {
+                let bi: BuildingInfo = get_building_info(mut dc, reg, cx + dx, cz + dz)
+                let ch: u8 = if highway_any(bi.highway) { '=' }
+                    else if rail_is_station(bi.rail.kind) { 'S' }
+                    else if bi.has_building && multi_is_multi(bi.multi_pos) { 'M' }
+                    else if bi.has_building { 'B' }
+                    else if bi.is_city && bi.planned_road == .Primary { '#' }
+                    else if bi.is_city && bi.street_type == .Park { 'p' }
+                    else if bi.is_city { '+' }
+                    else if bi.rail.kind != .None { '-' }
+                    else { '.' }
+                row.push_byte(ch)
+            }
+            dx += 1i32
+        }
+        lines.push(row.to_str() ?? "")
+        dz += 1i32
+    }
+    lines
+}

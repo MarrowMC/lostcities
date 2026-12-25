@@ -1,0 +1,497 @@
+namespace lostcities
+
+// Reusable 16x16x384 `ChunkDriver` scratch buffer, PostTodo queues,
+// zero-allocation pane/bar/fence/wall/stair auto-connection pass, and
+// run-coalesced diff flushing to `marrow.WorldWrite`.
+
+/// Maximum supported chunk height in blocks (`-64..320` = `384`).
+pub const MAX_CHUNK_H: i32 = 384i32
+
+/// Total cells in a `16 x 16 x 384` chunk buffer (`98,304`).
+pub const CHUNK_CELLS: u64 = 98304u64
+
+/// Pending loot-chest assignment produced during chunk generation.
+pub struct LootTodo {
+    /// Local X (`0..16`).
+    pub lx: i32
+    /// World Y.
+    pub y: i32
+    /// Local Z (`0..16`).
+    pub lz: i32
+    /// Loot condition asset name (for example `"chestloot"`).
+    pub condition: str
+    /// Source part short name.
+    pub part_name: str
+    /// Source building short name.
+    pub building_name: str
+}
+
+/// Pending mob-spawner assignment produced during chunk generation.
+pub struct SpawnerTodo {
+    /// Local X (`0..16`).
+    pub lx: i32
+    /// World Y.
+    pub y: i32
+    /// Local Z (`0..16`).
+    pub lz: i32
+    /// Resolved entity type ID (for example `"minecraft:zombie"`).
+    pub entity_id: str
+}
+
+/// Pending block-entity binary NBT payload (for example furnace coal in `palettes/default.json`).
+pub struct NbtTodo {
+    /// Dimension ID.
+    pub dim: i32
+    /// World X.
+    pub x: i32
+    /// World Y.
+    pub y: i32
+    /// World Z.
+    pub z: i32
+    /// Uncompressed named-root binary NBT bytes.
+    pub nbt: Vec<u8>
+}
+
+/// Pending sapling growth task drained on `on_server_tick` (`GlobalTodo`).
+@derive(Copy, Eq)
+pub struct SaplingTodo {
+    /// Dimension ID.
+    pub dim: i32
+    /// World X.
+    pub x: i32
+    /// World Y.
+    pub y: i32
+    /// World Z.
+    pub z: i32
+    /// Remaining bonemeal attempts.
+    pub tries_left: u8
+    /// Server tick when first queued (for unticketed expiry).
+    pub queued_tick: u64
+}
+
+/// Pending torch orientation fix (chunk-local).
+@derive(Copy, Eq)
+pub struct LocalPos {
+    /// Local X (`0..16`).
+    pub lx: i32
+    /// World Y.
+    pub y: i32
+    /// Local Z (`0..16`).
+    pub lz: i32
+}
+
+/// Edit-mode record of a stamped part inside a chunk.
+pub struct PartRecord {
+    /// Part canonical ID.
+    pub part_id: str
+    /// Origin local X.
+    pub ox: i32
+    /// Origin world Y.
+    pub oy: i32
+    /// Origin local Z.
+    pub oz: i32
+    /// Applied transform index (`0..7`).
+    pub transform: u8
+}
+
+/// Reusable `16 x 16 x 384` chunk voxel buffer (layout: `((y - min_y) * 16 + z) * 16 + x`).
+pub struct ChunkDriver {
+    /// Lowest world Y of the active dimension (for example `-64` or `0`).
+    pub min_y: i32
+    /// Active chunk height in blocks (`<= 384`).
+    pub height: i32
+    /// Original vanilla block states before Lost Cities edits.
+    pub orig: Vec<u32>
+    /// Working block states.
+    pub cur: Vec<u32>
+    /// Per-column lowest modified `y - min_y` (`MAX_CHUNK_H` if untouched).
+    pub dirty_lo: [i32; 256]
+    /// Per-column highest modified `y - min_y` (`-1` if untouched).
+    pub dirty_hi: [i32; 256]
+    /// Cursor local X.
+    pub cx: i32
+    /// Cursor world Y.
+    pub cy: i32
+    /// Cursor local Z.
+    pub cz: i32
+    /// Pending torch orientation fixes.
+    pub torches: Vec<LocalPos>
+    /// Pending loot-chest assignments.
+    pub loots: Vec<LootTodo>
+    /// Pending spawner assignments.
+    pub spawners: Vec<SpawnerTodo>
+    /// Pending block-entity NBT writes.
+    pub nbts: Vec<NbtTodo>
+    /// Pending saplings to enqueue into `GlobalTodo`.
+    pub saplings: Vec<LocalPos>
+    /// Recorded parts when `profile.editmode` is enabled.
+    pub part_records: Vec<PartRecord>
+    /// Reusable `16x16` noise scratch buffers (zero per-chunk heap allocs).
+    pub buf_rubble: [f64; 256]
+    /// Reusable `16x16` leaves noise scratch buffer.
+    pub buf_leaves: [f64; 256]
+    /// Reusable `16x16` ruin noise scratch buffer.
+    pub buf_ruin: [f64; 256]
+    /// Reusable `16x16` bottom-layer noise scratch buffer.
+    pub buf_bottom: [f64; 256]
+}
+
+/// Allocates a single reusable `ChunkDriver`.
+pub fn cd_new() -> ChunkDriver {
+    ChunkDriver {
+        min_y: -64i32, height: 384i32,
+        orig: Vec.filled<u32>(CHUNK_CELLS, 0u32),
+        cur: Vec.filled<u32>(CHUNK_CELLS, 0u32),
+        dirty_lo: [MAX_CHUNK_H; 256],
+        dirty_hi: [-1i32; 256],
+        cx: 0i32, cy: 0i32, cz: 0i32,
+        torches: Vec.with_capacity<LocalPos>(64u64),
+        loots: Vec.with_capacity<LootTodo>(16u64),
+        spawners: Vec.with_capacity<SpawnerTodo>(16u64),
+        nbts: Vec.with_capacity<NbtTodo>(8u64),
+        saplings: Vec.with_capacity<LocalPos>(16u64),
+        part_records: Vec.with_capacity<PartRecord>(32u64),
+        buf_rubble: [0.0f64; 256],
+        buf_leaves: [0.0f64; 256],
+        buf_ruin: [0.0f64; 256],
+        buf_bottom: [0.0f64; 256],
+    }
+}
+
+/// Resets dirty bounds and todo queues for a chunk of `[min_y, min_y + height)`.
+pub fn cd_reset(mut cd: ChunkDriver, min_y: i32, height: i32) {
+    cd.min_y = min_y
+    cd.height = clamp_i32(height, 16i32, MAX_CHUNK_H)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        cd.dirty_lo[i] = MAX_CHUNK_H
+        cd.dirty_hi[i] = -1i32
+        i += 1u64
+    }
+    cd.cx = 0i32
+    cd.cy = min_y
+    cd.cz = 0i32
+    cd.torches.clear()
+    cd.loots.clear()
+    cd.spawners.clear()
+    cd.nbts.clear()
+    cd.saplings.clear()
+    cd.part_records.clear()
+}
+
+/// Fills `cd` with a flat synthetic terrain (bedrock at `min_y`, stone up to `surface_y - 3`, dirt, grass, air above).
+pub fn cd_fill_flat(mut cd: ChunkDriver, st: StateTable, min_y: i32, height: i32, surface_y: i32) {
+    cd_reset(mut cd, min_y, height)
+    let h: i32 = cd.height
+    let dy: i32 = 0i32
+    while dy < h {
+        let y: i32 = min_y + dy
+        let sid: u32 = if y == min_y { st.bedrock }
+            else if y < surface_y - 3i32 { st.stone }
+            else if y < surface_y { st.dirt }
+            else if y == surface_y { st.grass_block }
+            else { st.air }
+        let base: u64 = (dy * 256i32).to_u64()
+        let k: u64 = 0u64
+        while k < 256u64 {
+            cd.orig[base + k] = sid
+            cd.cur[base + k] = sid
+            k += 1u64
+        }
+        dy += 1i32
+    }
+}
+
+/// Loads a live chunk column `(dim, chunk_x, chunk_z)` via `WorldRead.get_blocks` (one 16x16x16 section at a time).
+pub fn cd_load_live(mut cd: ChunkDriver, mut st: StateTable, dim: i32, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32) needs { marrow.WorldRead } {
+    cd_reset(mut cd, min_y, height)
+    let bx: i32 = chunk_x * 16i32
+    let bz: i32 = chunk_z * 16i32
+    let sec: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let dy: i32 = 0i32
+    while dy < cd.height {
+        let sh: i32 = min_i32(16i32, cd.height - dy)
+        let got: u32 = marrow.WorldRead.get_blocks(dim, bx, min_y + dy, bz, 16u32, sh.to_u32(), 16u32, mut sec.view_of_mut())
+        let n: u64 = (sh * 256i32).to_u64()
+        let base: u64 = (dy * 256i32).to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let raw: u32 = if got.to_u64() == n { sec[i] } else { st.air }
+            let sid: u32 = if raw == marrow.BLOCK_UNLOADED { st.air } else { raw }
+            if sid.to_u64() < STATE_LUT_CAP && (st.flags[sid.to_u64()] & SF_KNOWN) == 0u16 {
+                st_ensure_classified_live(mut st, sid)
+            }
+            cd.orig[base + i] = sid
+            cd.cur[base + i] = sid
+            i += 1u64
+        }
+        dy += sh
+    }
+}
+
+/// Exclusive upper world Y bound (`min_y + height`).
+@budget(max_heap_allocs: 0)
+pub fn cd_max_y_excl(cd: ChunkDriver) -> i32 { cd.min_y + cd.height }
+
+/// Reads the working block state at local `(x, y, z)` (`0` / air if out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn cd_get(cd: ChunkDriver, x: i32, y: i32, z: i32, air: u32) -> u32 {
+    if x < 0i32 || x >= 16i32 || z < 0i32 || z >= 16i32 { return air }
+    let dy: i32 = y - cd.min_y
+    if dy < 0i32 || dy >= cd.height { return air }
+    cd.cur[((dy * 16i32 + z) * 16i32 + x).to_u64()]
+}
+
+/// Writes `sid` at local `(x, y, z)` (ignores out-of-bounds and `hard_air` sentinel).
+@budget(max_heap_allocs: 0)
+pub fn cd_set(mut cd: ChunkDriver, x: i32, y: i32, z: i32, sid: u32) {
+    if x < 0i32 || x >= 16i32 || z < 0i32 || z >= 16i32 { return }
+    let dy: i32 = y - cd.min_y
+    if dy < 0i32 || dy >= cd.height { return }
+    let col: u64 = (z * 16i32 + x).to_u64()
+    let idx: u64 = (dy * 256i32).to_u64() + col
+    cd.cur[idx] = sid
+    if dy < cd.dirty_lo[col] { cd.dirty_lo[col] = dy }
+    if dy > cd.dirty_hi[col] { cd.dirty_hi[col] = dy }
+}
+
+/// Fills vertical range `[y0, y1)` at local `(x, z)` with `sid` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cd_set_range(mut cd: ChunkDriver, x: i32, y0: i32, z: i32, y1: i32, sid: u32) {
+    if x < 0i32 || x >= 16i32 || z < 0i32 || z >= 16i32 || y1 <= y0 { return }
+    let lo: i32 = max_i32(0i32, y0 - cd.min_y)
+    let hi: i32 = min_i32(cd.height, y1 - cd.min_y)
+    if hi <= lo { return }
+    let col: u64 = (z * 16i32 + x).to_u64()
+    let dy: i32 = lo
+    while dy < hi {
+        cd.cur[(dy * 256i32).to_u64() + col] = sid
+        dy += 1i32
+    }
+    if lo < cd.dirty_lo[col] { cd.dirty_lo[col] = lo }
+    if hi - 1i32 > cd.dirty_hi[col] { cd.dirty_hi[col] = hi - 1i32 }
+}
+
+/// Finds the highest non-foliage, non-empty block Y in column `(x, z)` (or `min_y` if void).
+@budget(max_heap_allocs: 0)
+pub fn cd_surface_y(cd: ChunkDriver, st: StateTable, x: i32, z: i32) -> i32 {
+    let col: u64 = (z * 16i32 + x).to_u64()
+    let dy: i32 = cd.height - 1i32
+    while dy >= 0i32 {
+        let sid: u32 = cd.cur[(dy * 256i32).to_u64() + col]
+        if !st_is_foliage_or_empty(st, sid) {
+            return cd.min_y + dy
+        }
+        dy -= 1i32
+    }
+    cd.min_y
+}
+
+/// Returns `true` when `(x, y, z)` has only air/non-solid blocks strictly above it.
+@budget(max_heap_allocs: 0)
+pub fn cd_sees_sky(cd: ChunkDriver, st: StateTable, x: i32, y: i32, z: i32) -> bool {
+    let col: u64 = (z * 16i32 + x).to_u64()
+    let dy: i32 = max_i32(0i32, y + 1i32 - cd.min_y)
+    while dy < cd.height {
+        let sid: u32 = cd.cur[(dy * 256i32).to_u64() + col]
+        if (st_flags(st, sid) & SF_FULL_SOLID) != 0u16 { return false }
+        dy += 1i32
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn can_attach_to(st: StateTable, grp: ConnGroup, nb: u32) -> bool {
+    let fl: u16 = st_flags(st, nb)
+    if (fl & (SF_AIR | SF_FLUID)) != 0u16 { return false }
+    if (fl & SF_FULL_SOLID) != 0u16 { return true }
+    if nb.to_u64() < STATE_LUT_CAP {
+        let ns: u16 = st.conn_slot[nb.to_u64()]
+        if ns != NONE_U16 {
+            let ng: ConnGroup = st.conn_groups[ns.to_u64()]
+            if grp.is_fence { return ng.is_fence }
+            if grp.is_wall { return !ng.is_fence }
+            return !ng.is_fence
+        }
+    }
+    (fl & SF_ATTACH) != 0u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn facing_step(f: u8) -> (i32, i32) {
+    if f == 0u8 { (0i32, -1i32) }
+    else if f == 1u8 { (1i32, 0i32) }
+    else if f == 2u8 { (0i32, 1i32) }
+    else { (-1i32, 0i32) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_diff_stair(cd: ChunkDriver, st: StateTable, x: i32, y: i32, z: i32, facing: u8, half: u8) -> bool {
+    let sid: u32 = cd_get(cd, x, y, z, st.air)
+    if sid.to_u64() >= STATE_LUT_CAP { return true }
+    let ss: u16 = st.stair_slot[sid.to_u64()]
+    if ss == NONE_U16 { return true }
+    let sg: StairGroup = st.stair_groups[ss.to_u64()]
+    sg.facing != facing || sg.half != half
+}
+
+/// Zero-allocation pass connecting all modified glass panes, iron bars, fences, walls, and corner stairs.
+@budget(max_heap_allocs: 0)
+pub fn cd_correct_connections(mut cd: ChunkDriver, st: StateTable) {
+    if st.conn_groups.is_empty() && st.stair_groups.is_empty() { return }
+    let z: i32 = 0i32
+    while z < 16i32 {
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let col: u64 = (z * 16i32 + x).to_u64()
+            let lo: i32 = cd.dirty_lo[col]
+            let hi: i32 = cd.dirty_hi[col]
+            if lo <= hi {
+                let dy: i32 = lo
+                while dy <= hi {
+                    let idx: u64 = (dy * 256i32).to_u64() + col
+                    let sid: u32 = cd.cur[idx]
+                    if sid.to_u64() < STATE_LUT_CAP {
+                        let y: i32 = cd.min_y + dy
+                        let cs: u16 = st.conn_slot[sid.to_u64()]
+                        if cs != NONE_U16 {
+                            let grp: ConnGroup = st.conn_groups[cs.to_u64()]
+                            let mask: u64 = 0u64
+                            if z > 0i32 && can_attach_to(st, grp, cd_get(cd, x, y, z - 1i32, st.air)) { mask |= 1u64 }
+                            if x < 15i32 && can_attach_to(st, grp, cd_get(cd, x + 1i32, y, z, st.air)) { mask |= 2u64 }
+                            if z < 15i32 && can_attach_to(st, grp, cd_get(cd, x, y, z + 1i32, st.air)) { mask |= 4u64 }
+                            if x > 0i32 && can_attach_to(st, grp, cd_get(cd, x - 1i32, y, z, st.air)) { mask |= 8u64 }
+                            if grp.is_wall {
+                                let above: u32 = cd_get(cd, x, y + 1i32, z, st.air)
+                                let straight: bool = mask == 5u64 || mask == 10u64
+                                if !straight || !st_is_air(st, above) {
+                                    mask |= 16u64
+                                }
+                            }
+                            let ns: u32 = grp.states[mask]
+                            if ns != 0u32 { cd.cur[idx] = ns }
+                        } else {
+                            let ss: u16 = st.stair_slot[sid.to_u64()]
+                            if ss != NONE_U16 {
+                                let sg: StairGroup = st.stair_groups[ss.to_u64()]
+                                let (fx, fz) = facing_step(sg.facing)
+                                let shape: u64 = 0u64
+                                let front: u32 = cd_get(cd, x + fx, y, z + fz, st.air)
+                                if front.to_u64() < STATE_LUT_CAP && st.stair_slot[front.to_u64()] != NONE_U16 {
+                                    let fg: StairGroup = st.stair_groups[st.stair_slot[front.to_u64()].to_u64()]
+                                    if fg.half == sg.half && (fg.facing & 1u8) != (sg.facing & 1u8) {
+                                        let (ox, oz) = facing_step((fg.facing + 2u8) & 3u8)
+                                        if is_diff_stair(cd, st, x + ox, y, z + oz, sg.facing, sg.half) {
+                                            shape = if fg.facing == ((sg.facing + 3u8) & 3u8) { 3u64 } else { 4u64 }
+                                        }
+                                    }
+                                }
+                                if shape == 0u64 {
+                                    let back: u32 = cd_get(cd, x - fx, y, z - fz, st.air)
+                                    if back.to_u64() < STATE_LUT_CAP && st.stair_slot[back.to_u64()] != NONE_U16 {
+                                        let bg: StairGroup = st.stair_groups[st.stair_slot[back.to_u64()].to_u64()]
+                                        if bg.half == sg.half && (bg.facing & 1u8) != (sg.facing & 1u8) {
+                                            let (bx, bz) = facing_step(bg.facing)
+                                            if is_diff_stair(cd, st, x + bx, y, z + bz, sg.facing, sg.half) {
+                                                shape = if bg.facing == ((sg.facing + 3u8) & 3u8) { 1u64 } else { 2u64 }
+                                            }
+                                        }
+                                    }
+                                }
+                                let ns: u32 = sg.shapes[shape]
+                                if ns != 0u32 { cd.cur[idx] = ns }
+                            }
+                        }
+                    }
+                    dy += 1i32
+                }
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of the entire working chunk buffer (for determinism tests).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn cd_hash(cd: ChunkDriver) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let n: u64 = (cd.height * 256i32).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        h ^= cd.cur[i].to_u64()
+        h *= 0x0000_0100_0000_01B3u64
+        i += 1u64
+    }
+    mix64(h)
+}
+
+/// Counts how many cells differ between `orig` and `cur`.
+@budget(max_heap_allocs: 0)
+pub fn cd_diff_count(cd: ChunkDriver) -> u32 {
+    let cnt: u32 = 0u32
+    let col: u64 = 0u64
+    while col < 256u64 {
+        let lo: i32 = cd.dirty_lo[col]
+        let hi: i32 = cd.dirty_hi[col]
+        let dy: i32 = lo
+        while dy <= hi {
+            let idx: u64 = (dy * 256i32).to_u64() + col
+            if cd.cur[idx] != cd.orig[idx] { cnt += 1u32 }
+            dy += 1i32
+        }
+        col += 1u64
+    }
+    cnt
+}
+
+/// Flushes only changed blocks to `marrow.WorldWrite`, coalescing vertical runs of `>= 2`
+/// identical states into `fill_box` (`CMD_BLOCK_BATCH`, 16 B/block vs 32 B/block for `set_block`).
+/// Returns the number of changed blocks emitted.
+pub fn cd_flush_live(cd: ChunkDriver, dim: i32, chunk_x: i32, chunk_z: i32) -> u32 needs { marrow.WorldWrite } {
+    let bx: i32 = chunk_x * 16i32
+    let bz: i32 = chunk_z * 16i32
+    let total: u32 = 0u32
+    let z: i32 = 0i32
+    while z < 16i32 {
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let col: u64 = (z * 16i32 + x).to_u64()
+            let lo: i32 = cd.dirty_lo[col]
+            let hi: i32 = cd.dirty_hi[col]
+            let dy: i32 = lo
+            while dy <= hi {
+                let idx: u64 = (dy * 256i32).to_u64() + col
+                let sid: u32 = cd.cur[idx]
+                if sid != cd.orig[idx] {
+                    let end: i32 = dy + 1i32
+                    while end <= hi {
+                        let eidx: u64 = (end * 256i32).to_u64() + col
+                        if cd.cur[eidx] == sid && cd.cur[eidx] != cd.orig[eidx] {
+                            end += 1i32
+                        } else {
+                            break
+                        }
+                    }
+                    let wx: i32 = bx + x
+                    let wz: i32 = bz + z
+                    let y0: i32 = cd.min_y + dy
+                    let len: i32 = end - dy
+                    if len == 1i32 {
+                        marrow.WorldWrite.set_block(dim, wx, y0, wz, sid)
+                    } else {
+                        marrow.WorldWrite.fill_box(dim, wx, y0, wz, wx, y0 + len - 1i32, wz, sid)
+                    }
+                    total += len.to_u32()
+                    dy = end
+                } else {
+                    dy += 1i32
+                }
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    total
+}
