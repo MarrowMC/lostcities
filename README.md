@@ -1,6 +1,6 @@
 # The Lost Cities (Unofficial Marrow Port)
 
-An unofficial, clean-room [Marrow](https://marrowmc.com) port of [McJtyMods/LostCities](https://github.com/McJtyMods/LostCities) (`26.4-13.0.1`, commit `faa84e2835a4bd0a4dea296830eb5da25af96a7e`, MIT) written in Blood `0.0.22` for standalone, unmodified vanilla Minecraft `26.4.1`.
+An unofficial, clean-room [Marrow](https://marrowmc.com) port of [McJtyMods/LostCities](https://github.com/McJtyMods/LostCities) (`26.4-13.0.1`, commit `faa84e2835a4bd0a4dea296830eb5da25af96a7e`, MIT) written in Blood `0.0.23` for standalone, unmodified vanilla Minecraft `26.4.1`.
 
 > **Not affiliated with McJty or McJtyMods.** Original mod, design, data assets, and GUI textures are copyright McJty and upstream LostCities contributors under the MIT license. See `LICENSE`, `LICENSE-UPSTREAM`, and `THIRD_PARTY_NOTICES.md`.
 

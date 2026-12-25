@@ -1,7 +1,7 @@
 # Parity Matrix: The Lost Cities (`lostcities`)
 
 - **Upstream:** `McJtyMods/LostCities`, branch `26.4_neo`, version `26.4-13.0.1`, commit `faa84e2835a4bd0a4dea296830eb5da25af96a7e` (2026-12-20), MIT (`LICENSE` blob `8864d4a39633c1bcb33a8983d146d0b6390ed3d0`).
-- **Port:** Unofficial standalone Marrow port (`MarrowMC/lostcities`), clean-room Blood `0.0.22`, Minecraft `26.4.1`, `sdk: "^0.3.9"`, `include_c_tags: true`, `deps: []`.
+- **Port:** Unofficial standalone Marrow port (`MarrowMC/lostcities`), clean-room Blood `0.0.23`, Minecraft `26.4.1`, `sdk: "^0.3.9"`, `include_c_tags: true`, `deps: []`.
 - **Verified snapshot:** `snap-b5925135` (`marrow 0.3.9`, `SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`, `720` opcodes).
 - **Release status:** `SHIPPED` (`v0.0.1` pre-release; **63 / 63** applicable rows `DONE`).
 
