@@ -185,7 +185,7 @@ pub fn lc_cmd_perm(cmd: LcCmd) -> u8 {
         .Config => 0u8,
         .BadUsage { .. } => 0u8,
         .NotOurs => 0u8,
-        .Update => 1u8,
+        .Update => 2u8,
         .RefreshWorld => 1u8,
         .Revert => 1u8,
         .Palette { .. } => 1u8,

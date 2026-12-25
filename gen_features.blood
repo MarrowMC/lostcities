@@ -235,7 +235,7 @@ priv fn generate_part_with_cp(
                                                 floor: (wy - bi_city_ground(info)) / FLOOR_HEIGHT,
                                                 floors_below: info.cellars, floors_above: info.floors,
                                                 part: part.short_name.clone(), below_part: "<none>", building: move bn,
-                                                biome: biome_kind_id(dc_biome(dc, info.cx, info.cz)),
+                                                biome: dc_biome_id(dc, info.cx, info.cz),
                                                 cx: info.cx, cz: info.cz, is_building: info.has_building,
                                                 is_sphere: dc_uses_spheres(dc) && !info.outside,
                                             }
@@ -1819,11 +1819,12 @@ priv fn generate_edge_vines(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetR
     }
 }
 
-/// Runs the complete deterministic Lost Cities generator on `cd` (already loaded with base terrain)
-/// for chunk `(cx, cz)`. Returns the chunk's `BuildingInfo`.
-pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cx: i32, cz: i32) -> BuildingInfo {
+/// Runs the `RAW_GENERATION` stage of Lost Cities on `cd` (everything except `CitySphere`
+/// domes and monorails, which run at `TOP_LAYER_MODIFICATION` via `generate_chunk_top_layer`).
+pub fn generate_chunk_raw(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cx: i32, cz: i32) -> BuildingInfo {
     let info: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
     if !reg.ready || !st.ready || info.citystyle_idx == NONE_U32 { return info }
+    if dc_biome(dc, cx, cz).code == 7u8 { return info }
     let cp: CompiledPalette = compile_info_palette(reg, st, info)
     let rng: JavaRng = jrng_new(chunk_seed(dc.seed, cx, cz, 341873128712u64, 132897987541u64))
 
@@ -1890,7 +1891,7 @@ pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistr
         }
         generate_stuff(mut cd, dc, reg, st, cp, info)
     } else {
-        if !info.direct_avoid && (profile_is_default(dc.profile) || profile_is_void_spheres(dc.profile)) {
+        if (!info.direct_avoid || !dc.avoid_flattening) && (profile_is_default(dc.profile) || profile_is_void_spheres(dc.profile)) {
             correct_terrain_shape(mut cd, mut dc, reg, st, info)
         }
         // In raised-sea-level profiles (atlantis), flood open air below water_level cleanly.
@@ -1924,14 +1925,10 @@ pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistr
     if !da.explosions.is_empty() {
         break_blocks_for_damage(mut cd, dc, st, cp, info, da, mut drng)
     }
-    // City spheres & monorails (runs after terrain/buildings; will move to TOP_LAYER_MODIFICATION once GAP-LC-01 lands).
-    if dc_uses_spheres(dc) {
-        generate_spheres(mut cd, mut dc, reg, st, cp, info, mut rng)
-    }
     generate_edge_vines(mut cd, mut dc, reg, st, info)
     cd_correct_connections(mut cd, st)
 
-    // Remove loot/spawner/sapling todos whose block was destroyed by ruins or explosions.
+    // Remove loot/spawner/NBT todos whose block was destroyed by ruins or explosions.
     let kept_l: Vec<LootTodo> = Vec.new<LootTodo>()
     let i: u64 = 0u64
     while i < cd.loots.len() {
@@ -1943,8 +1940,70 @@ pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistr
     }
     cd.loots = move kept_l
 
+    let kept_s: Vec<SpawnerTodo> = Vec.new<SpawnerTodo>()
+    i = 0u64
+    while i < cd.spawners.len() {
+        let .Some(sp) = cd.spawners.get_view(i) else { break }
+        if !st_is_empty(st, cd_get(cd, sp.lx, sp.y, sp.lz, st.air)) {
+            kept_s.push(SpawnerTodo { lx: sp.lx, y: sp.y, lz: sp.lz, entity_id: sp.entity_id.clone() })
+        }
+        i += 1u64
+    }
+    cd.spawners = move kept_s
+
+    let kept_n: Vec<NbtTodo> = Vec.new<NbtTodo>()
+    let bx: i32 = cx * 16i32
+    let bz: i32 = cz * 16i32
+    i = 0u64
+    while i < cd.nbts.len() {
+        let .Some(nt) = cd.nbts.get_view(i) else { break }
+        if !st_is_empty(st, cd_get(cd, nt.x - bx, nt.y, nt.z - bz, st.air)) {
+            let nb: Vec<u8> = Vec.with_capacity<u8>(nt.nbt.len())
+            let k: u64 = 0u64
+            while k < nt.nbt.len() { nb.push(nt.nbt[k]); k += 1u64 }
+            kept_n.push(NbtTodo { dim: nt.dim, x: nt.x, y: nt.y, z: nt.z, nbt: move nb })
+        }
+        i += 1u64
+    }
+    cd.nbts = move kept_n
+
     dc.stats.chunks += 1u64
     if do_city { dc.stats.city_chunks += 1u64 }
     if do_city && info.has_building { dc.stats.building_chunks += 1u64 }
+    if !do_city && (info.direct_avoid || dc.avoid_adj_oracle.contains(pack_cc(cx, cz))) {
+        dc.stats.avoided_chunks += 1u64
+    }
+    info
+}
+
+/// Returns `true` when chunk `(cx, cz)` can be modified by `generate_chunk_top_layer` (spheres or monorails).
+pub fn chunk_needs_top_layer(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    if !dc_uses_spheres(dc) { return false }
+    if dc_biome(dc, cx, cz).code == 7u8 { return false }
+    if profile_is_space(dc.profile) { return true }
+    let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+    sp.enabled && sp.radius > 3.0f32
+}
+
+/// Runs the `TOP_LAYER_MODIFICATION` stage (`LostCitySphereFeature`: glass domes, borders,
+/// `clearAbove`/`clearBelow`, and `space` monorails) after vanilla biome decoration.
+pub fn generate_chunk_top_layer(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cx: i32, cz: i32) -> bool {
+    if !reg.ready || !st.ready || !chunk_needs_top_layer(mut dc, reg, cx, cz) { return false }
+    let info: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+    if info.citystyle_idx == NONE_U32 { return false }
+    let cp: CompiledPalette = compile_info_palette(reg, st, info)
+    let rng: JavaRng = jrng_new(chunk_seed(dc.seed, cx, cz, 71928374651u64, 49182736459u64))
+    generate_spheres(mut cd, mut dc, reg, st, cp, info, mut rng)
+    cd_correct_connections(mut cd, st)
+    true
+}
+
+/// Runs both `RAW_GENERATION` and `TOP_LAYER_MODIFICATION` stages sequentially on `cd`
+/// (used by pure unit and determinism tests).
+pub fn generate_chunk(mut cd: ChunkDriver, mut dc: DimContext, reg: AssetRegistry, st: StateTable, cx: i32, cz: i32) -> BuildingInfo {
+    let info: BuildingInfo = generate_chunk_raw(mut cd, mut dc, reg, st, cx, cz)
+    if dc_uses_spheres(dc) {
+        let _ = generate_chunk_top_layer(mut cd, mut dc, reg, st, cx, cz)
+    }
     info
 }

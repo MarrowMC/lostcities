@@ -4,40 +4,28 @@ An unofficial, clean-room [Marrow](https://marrowmc.com) port of [McJtyMods/Lost
 
 > **Not affiliated with McJty or McJtyMods.** Original mod, design, data assets, and GUI textures are copyright McJty and upstream LostCities contributors under the MIT license. See `LICENSE`, `LICENSE-UPSTREAM`, and `THIRD_PARTY_NOTICES.md`.
 
-## Status: `BLOCKED_ON_CORE` (Untagged Working Slice)
+![The Lost Cities on standalone Minecraft 26.4.1](./docs/cover.webp)
 
-This repository is pushed **untagged** (`v0.0.1` is withheld) because 11 of 63 applicable parity items wait on additive Marrow core primitives and one core bug fix (`GAP-LC-00` through `GAP-LC-08`, plus shared `GAP-MA-03`). See [`PARITY.md`](./PARITY.md) for the full 68-row matrix (52 `DONE`, 11 `BLOCKED`, 0 `TODO`, 5 `N/A`).
+## Features (`v0.0.1`, 63/63 Applicable Parity)
 
-### What works live on Minecraft `26.4.1`
+See [`PARITY.md`](./PARITY.md) for the full 68-row matrix (`63 DONE`, `0 BLOCKED`, `0 TODO`, `5 N/A`).
 
-- **All 322 upstream data assets** across 13 registries (`207` parts, `37` buildings, `14` multibuildings, `39` palettes, `12` variants, `4` styles, `5` citystyles, `2` worldstyles, `3` conditions, `5` scattered, `3` stuff; `0` load errors), with stacked datapack loading and `/reload` tracking.
-- **659 resolved blockstates** (`0` missing), including partial property merging, 7-way rotation/mirror/rail-shape transforms, and automatic connection LUTs for panes, iron bars, fences, walls (`9` groups), and stairs (`40` groups).
-- **17 built-in profiles and all 163 config keys** (15 public + 2 private outside profiles `bio_wasteland` and `void_outside`), with JSON round-trip and atomic validation.
-- **Deterministic city generation** (`9x9` forward-vs-reverse bit-identical): `HGRIDV1` streets, `INTERV1` intersections, legacy/hierarchical highways, 13 railway types (including underground stations and rail dungeons), `2x2`/`3x3` multibuildings, bridges, corridors, parks, fountains, ruins, explosions, edge vines, `atlantis` flooding, and `CitySphere` glass domes with monorails.
-- **Loot chests:** `lostcities:chests/lostcitychest`, `lostcities:chests/raildungeonchest`, and vanilla chest loot tables, verified live with deterministic seeds (drained on `on_server_tick` after chunk promotion until `GAP-LC-00` is fixed).
-- **Classic bed portal and `lostcities:lostcity` dimension:** Right-click a bed placed on 2 diamond blocks surrounded by 6 skulls to travel into `lostcities:lostcity` (`minecraft:noise`, `min_y=0`, `height=256`, default `biosphere` profile with city-bearing glass domes).
-- **In-game `GuiLCConfig` (`OPEN_CONFIG` / `/lostcities config`):** Native dark-slate beveled Minecraft UI with profile list, thumbnail icons, 6 tabs (`Cities`, `Buildings`, `Damage`, `Transport`, `Various`, `All` with 163-key search), and a live `36x36` chunk preview map. Verified at `1280x720` (`guiScale: 2`) and `3440x1440` (`guiScale: 3`).
-- **Persistence & networking:** Checksummed `LCW1` world save blob (`lostcities.msav`) and permission-gated C2S/S2C profile sync (`perm_level >= 2`, `[a-z0-9_-]{0,48}`, `24 KiB` cap).
-- **Declarative Brigadier commands** (`/lostcities`, alias `/lost`) with non-op permission gating.
-
-### Remaining core blockers (before `v0.0.1`)
-
-- `GAP-LC-00` (P0): `Mc264EntityCombat.handleSetContainerLootTable` calls `be.setChanged()` (deadlocks during `HOOK_CHUNK_GEN`) and returns `false` (`CMD_SERVER_UNHANDLED`) on unloaded or non-container targets.
-- `GAP-LC-01` (P0): Staged `RAW_GENERATION` and `TOP_LAYER_MODIFICATION` chunk-gen hooks, batched `LevelChunkSection` writer, and `PoiManager` sync for `needspoi`.
-- `GAP-LC-02` (P0): Synchronous batched unloaded-chunk height (`ChunkGenerator.getFirstFreeHeight`) and noise biome (`BiomeSource.createCachingResolver` / `NoiseBiomeResolver.getNoiseBiome`) query.
-- `GAP-LC-03` (P0): `CreateWorldScreen$MoreTab` `"Cities"` button target and `SCREEN_FLAG_ALLOW_OVER_MENU` parent support.
-- `GAP-LC-04` (P0): Least-privilege `WorldWrite.set_spawner_entity` (without `.Admin`) because `MOB_SPAWNER` is in `BlockEntityTypes.OP_ONLY_CUSTOM_DATA`.
-- `GAP-LC-05` (P0): Initial world-spawn and `PlayerSpawnFinder.findSpawn` override for `CavernSpawn`, `SphereSpawn`, `space`/`floating`, and `spawn*` options.
-- `GAP-LC-06` (P1): `StructureManager` / `ChunkAccess.getAllReferences` query for `StructureAvoidance`.
-- `GAP-LC-07` (P1): `ServerPlayer.startSleepInBed` interception for exact `CanPlayerSleepEvent` parity.
-- `GAP-LC-08` (P1): Server-side sandboxed JSON export for `config/lostcities/profiles/*.json`, `/lostcities saveprofile`, `/lostcities exportpart`, and `/lostcities update`.
-- `GAP-MA-03` (shared): Deterministic forced `SaplingBlock.advanceTree` (current `apply_bonemeal` retry loop grows saplings probabilistically).
+- **Create World integration:** Pick a profile before creating a world using the `Cities` button (with a `16x16` icon and tooltip) on `CreateWorldScreen`'s `More` tab. Closing `GuiLCConfig` restores your world-creation settings intact.
+- **17 built-in profiles and all 163 config keys:** 15 public profiles (`default`, `ancient`, `atlantis`, `biosphere`, `biosphere_caves`, `cavern`, `floating`, `largecities`, `nodamage`, `onlycities`, `rarecities`, `safe`, `space`, `tallbuildings`, `wasteland`) plus 2 private outside profiles (`bio_wasteland`, `void_outside`), and custom JSON profiles stored in `config/lostcities/profiles/*.json`.
+- **Staged, batched world generation:** Cities, streets, highways, railways, bridges, and ruins run at `RAW_GENERATION` before vanilla decoration (so vanilla snow, lighting, and initial mob spawns see them). Glass `CitySphere` domes and monorails run at `TOP_LAYER_MODIFICATION`. Blocks flush through batched `WorldWrite.write_chunk_sections` with automatic heightmap priming and `PoiManager` sync for `lostcities:needspoi` job sites.
+- **Terrain- and biome-aware, order-independent planning:** Samples unloaded-chunk heights (`OCEAN_FLOOR_WG`) and noise biomes via `WorldRead.sample_gen_columns` for multi-level terraced cities, `citystyle_desert` sandstone/terracotta cities, ocean/river multipliers, and deep-ocean oil rigs.
+- **Vanilla structure avoidance:** Reads `ChunkAccess.getAllReferences()` via `WorldRead.chunk_structure_refs` to keep cities (and optional terrain flattening) out of `#minecraft:village` and configured structures (including stacked datapack structure tags), with a 1-chunk transition ring.
+- **Populated mob spawners, loot chests, and forced trees:** Populates `minecraft:spawner` blocks (`zombie`, `skeleton`, `spider`, `blaze`, `witch`) directly during chunk generation with `WorldWrite.set_spawner_entity` (no `.Admin` capability), assigns deterministic `lostcitychest` / `raildungeonchest` / vanilla loot tables directly on the `ProtoChunk`, writes non-op block-entity NBT, and grows park and rooftop saplings via `WorldWrite.apply_bonemeal_ex`.
+- **All 322 upstream data assets and 659 blockstates:** Loaded across 13 registries with stacked datapack support and `/reload` tracking (`0` errors, `0` missing blockstates), 7-way rotation/mirror/rail-shape transforms, and automatic connection LUTs for panes, iron bars, fences, walls, and stairs.
+- **Lost City dimension, bed portal, and safe world spawn:** Sleep in a bed placed on 2 diamond blocks surrounded by 6 skulls to travel between the Overworld and `lostcities:lostcity` (intercepted via `BEV_START_SLEEP` without setting your respawn point). `.WorldSpawn` places initial and respawned players safely inside biosphere domes, caverns, and floating cities.
+- **In-game `GuiLCConfig` (`OPEN_CONFIG` / `/lostcities config`):** Native dark-slate beveled Minecraft UI with profile list, thumbnail icons, 6 tabs (`Cities`, `Buildings`, `Damage`, `Transport`, `Various`, `All` with 163-key search), and a live `36x36` chunk preview map.
+- **Sandboxed profile and part JSON export:** `/lostcities saveprofile`, `/lostcities exportpart`, and `/lostcities update` write atomically inside `config/lostcities/profiles/` and `exports/lostcities/` on both integrated and dedicated servers, refusing path traversal and reserved names.
 
 ## Capabilities
 
-Declared in `marrow.blood` (least privilege, no `.Admin`):
+Declared in `marrow.blood` (least privilege, no `.Admin`, no PC-wide host access):
 
-`[.WorldRead, .WorldWrite, .Gen, .Input, .Hud, .Assets, .Net, .Save]`
+`[.WorldRead, .WorldWrite, .Gen, .Input, .Hud, .Assets, .Net, .Save, .Files]`
 
 ## Commands
 
@@ -46,17 +34,16 @@ Root: `/lostcities` (alias `/lost`).
 | Subcommand | Permission | Description |
 | --- | :---: | --- |
 | `config` | 0 | Open `GuiLCConfig` on the client. |
-| `debug` | 0 | Print chunk profile, city factor, level, building, highway, and rail info. |
-| `stats` | 0 | Print generated chunk, building, block, loot, spawner, and missing-state counts. |
+| `debug` | 0 | Print chunk profile, city factor, level, sampled height, biome, avoidance, building, highway, and rail info. |
+| `stats` | 0 | Print chunk, `TOP_LAYER`, section, POI-section, block, loot, spawner, NBT, avoided, sampled, and missing-state counts. |
 | `map` | 0 | Print a `21x11` ASCII chunk map centered on the player. |
+| `refreshworld`, `revert`, `palette` | 1 | Clear dimension caches, clear active edit session, or inspect the block below. |
 | `profile [name]` | 2 | Show or set the active overworld profile (`disabled` to turn off). |
-| `saveprofile <name>` | 2 | Save the active profile into world data (hardened from upstream level 0). |
-| `locate <building>` | 2 | Find the nearest matching building within 40 chunks. |
-| `locatepart <part>` | 2 | Find the nearest matching part within 30 chunks. |
-| `createpart <part>` | 2 | Stamp a building part at the player's chunk. |
-| `createbuilding <building> [floors] [cellars]` | 2 | Stamp a building at the player's chunk. |
-| `listparts`, `refreshworld`, `revert`, `palette` | 2 | Inspect/manage parts, caches, and palette block lookup. |
-| `editpart`, `resumeedit`, `exportpart <name>`, `update` | 3 | Part-editing session and JSON export (`exportpart` saves JSON to world data). |
+| `saveprofile <name>` | 2 | Save the active profile to `config/lostcities/profiles/<name>.json` and world data. |
+| `update` | 2 | Export the active edit session or tracked chunk parts to `exports/lostcities/datapack/data/lostcities/lostcities/parts/`. |
+| `locate <building>`, `locatepart <part>` | 3 | Find the nearest matching building (40 chunks) or part (30 chunks). |
+| `createpart <part>`, `createbuilding <building> [floors] [cellars]` | 3 | Stamp a part or building in the world. |
+| `listparts`, `editpart`, `resumeedit`, `exportpart <name>` | 3 | Inspect/edit parts and export JSON to `exports/lostcities/parts/<name>.json`. |
 
 ## Standalone `26.4.1` Data Migrations
 
@@ -73,19 +60,26 @@ Root: `/lostcities` (alias `/lost`).
 ```powershell
 marrow check . --strict-wiring
 marrow test . --sdk <path-to-marrow-sdk> --db <private-temp-db>
-marrow fuse --compile . -o lostcities.clot --mc 26.4.1 --sdk <path-to-marrow-sdk> --db <private-temp-db> --release --include-c-tags
+marrow fuse --compile . -o lostcities.clot --mc 26.4.1 --sdk <path-to-marrow-sdk> --db <private-temp-db> --release
+marrow pack . -o dist --json
 ```
 
-Verified on `snap-40b25370` (`marrow 0.3.8`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`, `blood 0.0.22`):
+Verified on `snap-b5925135` (`marrow 0.3.9`, `SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`, `blood 0.0.22`):
 
-- `marrow check . --strict-wiring`: passed (`0` violations).
-- `marrow test .`: `14/14` passed (`0` failed, `0` refused).
-- `marrow fuse --compile --release --include-c-tags`: `2,326,720 B` (`blake3 dd773fe4bef6ea3b..`, `675` assets, `320` `c:*` tags).
-- Live headless Minecraft `26.4.1` E2E (`tests/e2e/`, `0` traps, `0` quarantined):
-  - `01_city_720p.json`: `230/231` (1 `strict_logs` violation from `GAP-LC-00`: `CMD_SERVER_UNHANDLED` for `CMD_PLAYER_OP` when a chunk unloaded during `/tp`).
-  - `02_ultrawide_1440p.json` (`3440x1440`, `guiScale: 3`, `minecraft:noise` overworld): `50/50` passed.
-  - `03_nonop_720p.json` (`survival`, `cheats: false`): `29/29` passed.
-  - `04_reload_720p.json` (save/quit/relaunch `LCW1` persistence): `26/26` passed.
+| Check | Result |
+| --- | --- |
+| `marrow check . --strict-wiring` | PASS (`0` violations) |
+| `marrow check <unpacked .marrow> --sandbox --allow-files` | PASS (`0` violations) |
+| `marrow test .` | PASS (`20/20`) |
+| `marrow fuse --compile --release` | PASS (`2,441,856 B`, `676` assets, `320` `c:*` tags, `0` warnings) |
+| `marrow fuzz` (`0x6D6172726F77`, `200x100`, fault `0.05`) | PASS (`0` traps, `0` violations) |
+| `marrow fuzz` (`0x4C4F535443495459`, `200x100`, fault `0.25`) | PASS (`0` traps, `0` violations) |
+| E2E `01_city_720p.json` (`deep_flat`, 5 profiles, loot, `BEV_START_SLEEP`, `Files` + traversal) | PASS (`248/248`) |
+| E2E `02_ultrawide_1440p.json` (`3440x1440`, `guiScale: 3`, `default` noise + structures) | PASS (`53/53`) |
+| E2E `03_nonop_720p.json` (`survival`, `cheats: false`) | PASS (`29/29`) |
+| E2E `04_reload_720p.json` (`relaunch=true`, `LCW1` + disk profile reload) | PASS (`39/39`) |
+| E2E `05_worldgen_proof_720p.json` (spawners, POI, village avoidance, desert style, `WORLD_SPAWN_FIND`) | PASS (`79/79`) |
+| E2E `06_create_world_720p.json` (`CreateWorldScreen` `More` tab, restore, `WORLD_SPAWN_INITIAL`) | PASS (`63/63`) |
 
 ## License
 

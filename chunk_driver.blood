@@ -134,6 +134,14 @@ pub struct ChunkDriver {
     pub buf_ruin: [f64; 256]
     /// Reusable `16x16` bottom-layer noise scratch buffer.
     pub buf_bottom: [f64; 256]
+    /// Reusable `16x16x16` section-read scratch buffer.
+    pub sec_read: Vec<u32>
+    /// Reusable palette scratch buffer for `cd_flush_sections`.
+    pub sec_pal: Vec<u32>
+    /// Reusable `4096`-entry index scratch buffer for `cd_flush_sections`.
+    pub sec_idx: Vec<u16>
+    /// Reusable O(1) `state_id -> palette_idx` LUT for `cd_flush_sections` (reset per section).
+    pub sec_lut: Vec<u16>
 }
 
 /// Allocates a single reusable `ChunkDriver`.
@@ -155,6 +163,10 @@ pub fn cd_new() -> ChunkDriver {
         buf_leaves: [0.0f64; 256],
         buf_ruin: [0.0f64; 256],
         buf_bottom: [0.0f64; 256],
+        sec_read: Vec.filled<u32>(4096u64, 0u32),
+        sec_pal: Vec.with_capacity<u32>(256u64),
+        sec_idx: Vec.filled<u16>(4096u64, marrow.CHUNK_SECTION_UNCHANGED),
+        sec_lut: Vec.filled<u16>(STATE_LUT_CAP, marrow.CHUNK_SECTION_UNCHANGED),
     }
 }
 
@@ -207,16 +219,15 @@ pub fn cd_load_live(mut cd: ChunkDriver, mut st: StateTable, dim: i32, chunk_x: 
     cd_reset(mut cd, min_y, height)
     let bx: i32 = chunk_x * 16i32
     let bz: i32 = chunk_z * 16i32
-    let sec: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let dy: i32 = 0i32
     while dy < cd.height {
         let sh: i32 = min_i32(16i32, cd.height - dy)
-        let got: u32 = marrow.WorldRead.get_blocks(dim, bx, min_y + dy, bz, 16u32, sh.to_u32(), 16u32, mut sec.view_of_mut())
+        let got: u32 = marrow.WorldRead.get_blocks(dim, bx, min_y + dy, bz, 16u32, sh.to_u32(), 16u32, mut cd.sec_read.view_of_mut())
         let n: u64 = (sh * 256i32).to_u64()
         let base: u64 = (dy * 256i32).to_u64()
         let i: u64 = 0u64
         while i < n {
-            let raw: u32 = if got.to_u64() == n { sec[i] } else { st.air }
+            let raw: u32 = if got.to_u64() == n { cd.sec_read[i] } else { st.air }
             let sid: u32 = if raw == marrow.BLOCK_UNLOADED { st.air } else { raw }
             if sid.to_u64() < STATE_LUT_CAP && (st.flags[sid.to_u64()] & SF_KNOWN) == 0u16 {
                 st_ensure_classified_live(mut st, sid)
@@ -444,6 +455,105 @@ pub fn cd_diff_count(cd: ChunkDriver) -> u32 {
         col += 1u64
     }
     cnt
+}
+
+/// Flushes changed `16x16x16` sections via batched `marrow.WorldWrite.write_chunk_sections`
+/// (valid inside `HOOK_CHUNK_DECORATE` and `HOOK_CHUNK_GEN`). Sets `SEC_FLAG_SYNC_POI` on any
+/// section where a `lostcities:needspoi` (`SF_POI`) block was placed or removed. Heightmaps are
+/// primed once per modified chunk by the host at stage end.
+/// Returns `(blocks_written, sections_written, poi_sections)`.
+pub fn cd_flush_sections(mut cd: ChunkDriver, st: StateTable, dim: i32, chunk_x: i32, chunk_z: i32) -> (u32, u32, u32) needs { marrow.WorldWrite } {
+    let min_dy: i32 = MAX_CHUNK_H
+    let max_dy: i32 = -1i32
+    let col: u64 = 0u64
+    while col < 256u64 {
+        let lo: i32 = cd.dirty_lo[col]
+        let hi: i32 = cd.dirty_hi[col]
+        if lo <= hi {
+            if lo < min_dy { min_dy = lo }
+            if hi > max_dy { max_dy = hi }
+        }
+        col += 1u64
+    }
+    if max_dy < min_dy { return (0u32, 0u32, 0u32) }
+
+    let total_blocks: u32 = 0u32
+    let total_secs: u32 = 0u32
+    let total_poi: u32 = 0u32
+    let si: i32 = min_dy / 16i32
+    let si_end: i32 = min_i32(max_dy, cd.height - 1i32) / 16i32
+    while si <= si_end {
+        let dy0: i32 = si * 16i32
+        let sh: i32 = min_i32(16i32, cd.height - dy0)
+        let n: u64 = (sh * 256i32).to_u64()
+        let base: u64 = (dy0 * 256i32).to_u64()
+        cd.sec_pal.clear()
+        let changed: u32 = 0u32
+        let has_poi: bool = false
+        let i: u64 = 0u64
+        while i < 4096u64 {
+            if i < n {
+                let cur: u32 = cd.cur[base + i]
+                let orig: u32 = cd.orig[base + i]
+                if cur != orig {
+                    let pidx: u16 = marrow.CHUNK_SECTION_UNCHANGED
+                    if cur.to_u64() < STATE_LUT_CAP {
+                        let cached: u16 = cd.sec_lut[cur.to_u64()]
+                        if cached != marrow.CHUNK_SECTION_UNCHANGED {
+                            pidx = cached
+                        } else if cd.sec_pal.len() < marrow.CHUNK_SECTION_MAX_PALETTE {
+                            pidx = cd.sec_pal.len().to_u16()
+                            cd.sec_pal.push(cur)
+                            cd.sec_lut[cur.to_u64()] = pidx
+                        }
+                    } else {
+                        let pi: u64 = 0u64
+                        while pi < cd.sec_pal.len() {
+                            if cd.sec_pal[pi] == cur { pidx = pi.to_u16(); break }
+                            pi += 1u64
+                        }
+                        if pidx == marrow.CHUNK_SECTION_UNCHANGED && cd.sec_pal.len() < marrow.CHUNK_SECTION_MAX_PALETTE {
+                            pidx = cd.sec_pal.len().to_u16()
+                            cd.sec_pal.push(cur)
+                        }
+                    }
+                    cd.sec_idx[i] = pidx
+                    if pidx != marrow.CHUNK_SECTION_UNCHANGED {
+                        changed += 1u32
+                        if !has_poi && (((st_flags(st, cur) | st_flags(st, orig)) & SF_POI) != 0u16) {
+                            has_poi = true
+                        }
+                    }
+                } else {
+                    cd.sec_idx[i] = marrow.CHUNK_SECTION_UNCHANGED
+                }
+            } else {
+                cd.sec_idx[i] = marrow.CHUNK_SECTION_UNCHANGED
+            }
+            i += 1u64
+        }
+        if changed > 0u32 {
+            let sec_y: i32 = floor_div_i32(cd.min_y + dy0, 16i32)
+            let flags: u32 = if has_poi { marrow.SEC_FLAG_SYNC_POI } else { 0u32 }
+            if marrow.WorldWrite.write_chunk_sections(dim, chunk_x, chunk_z, sec_y, flags, cd.sec_pal.view_of(), cd.sec_idx.view_of()) {
+                total_blocks += changed
+                total_secs += 1u32
+                if has_poi { total_poi += 1u32 }
+            }
+        }
+        // Reset only the LUT slots touched by this section (O(palette_len), zero alloc).
+        let ri: u64 = 0u64
+        while ri < cd.sec_pal.len() {
+            let sid: u32 = cd.sec_pal[ri]
+            if sid.to_u64() < STATE_LUT_CAP {
+                cd.sec_lut[sid.to_u64()] = marrow.CHUNK_SECTION_UNCHANGED
+            }
+            ri += 1u64
+        }
+        cd.sec_pal.clear()
+        si += 1i32
+    }
+    (total_blocks, total_secs, total_poi)
 }
 
 /// Flushes only changed blocks to `marrow.WorldWrite`, coalescing vertical runs of `>= 2`

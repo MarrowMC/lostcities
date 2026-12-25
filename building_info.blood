@@ -186,14 +186,15 @@ pub fn get_chunk_chars(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32)
     }
     // Check deterministic structure-avoidance oracle across the whole multibuilding footprint.
     let direct_avoid: bool = dc.avoid_oracle.contains(key)
-    if is_city && !dc.avoid_oracle.is_empty() {
+    if is_city && (!dc.avoid_oracle.is_empty() || !dc.avoid_adj_oracle.is_empty()) {
         let x0: i32 = cx - mp.x
         let z0: i32 = cz - mp.z
         let ax: i32 = x0
         while ax < x0 + mp.w {
             let az: i32 = z0
             while az < z0 + mp.h {
-                if dc.avoid_oracle.contains(pack_cc(ax, az)) { is_city = false }
+                let ak: u64 = pack_cc(ax, az)
+                if dc.avoid_oracle.contains(ak) || dc.avoid_adj_oracle.contains(ak) { is_city = false }
                 az += 1i32
             }
             ax += 1i32
@@ -491,7 +492,8 @@ pub fn get_building_info(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i3
     let north_city: bool = get_chunk_chars(mut dc, reg, cx, cz - 1i32).is_city
     let door_ch: f32 = if cc.outside { dc.outside_profile.building_doorwaychance } else { dc.profile.building_doorwaychance }
     let in_sp: bool = dc_uses_spheres(dc) && !cc.outside
-    let bm_id: str = biome_kind_id(dc_biome(dc, cx, cz))
+    dc_note_need(mut dc, cx, cz)
+    let bm_id: str = dc_biome_id(dc, cx, cz)
     let b_short: str = if cc.building_idx != NONE_U32 { reg.buildings[cc.building_idx.to_u64()].short_name.clone() } else { "" }
     let below_name: str = "<none>"
     let fi: i32 = 0i32
@@ -704,6 +706,7 @@ pub fn get_bridge_part(mut dc: DimContext, reg: AssetRegistry, info: BuildingInf
     let is_x: bool = orient == .X
     if is_x && !info.x_bridge { return NONE_U32 }
     if !is_x && (!info.z_bridge || get_bridge_part(mut dc, reg, info, .X) != NONE_U32) { return NONE_U32 }
+    dc_note_need(mut dc, info.cx, info.cz)
     if !biome_is_water(dc_biome(dc, info.cx, info.cz)) { return NONE_U32 }
     let bt: u32 = info.bridge_idx
     let d: i32 = 1i32

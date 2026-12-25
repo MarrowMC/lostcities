@@ -5,7 +5,7 @@ namespace lostcities
 // HierarchicalStreetPlanner (HGRIDV1), CitySphere + Monorails, City,
 // LegacyHighway + IntercityHighwayPlanner (INTERV1), Railway, and DamageArea.
 
-/// Deterministic biome summary for a chunk (populated from oracle or defaults until GAP-LC-02).
+/// Deterministic biome summary for a chunk (populated via `WorldRead.sample_gen_columns` or tests).
 @derive(Copy, Eq)
 pub struct BiomeKind {
     /// `0=plains/temperate, 1=desert, 2=badlands, 3=ocean, 4=deep_ocean, 5=river, 6=beach, 7=void`.
@@ -38,6 +38,14 @@ pub fn biome_matches(m: TagMatcher, b: BiomeKind) -> bool {
     matcher_test_biome(m, biome_kind_id(b), b.code == 3u8, b.code == 4u8, b.code == 5u8, b.code == 6u8)
 }
 
+/// Tests a `TagMatcher` against chunk `(cx, cz)`'s exact sampled biome ID and `BiomeKind`.
+pub fn biome_matches_dc(dc: DimContext, m: TagMatcher, cx: i32, cz: i32) -> bool {
+    if matcher_is_any(m) { return true }
+    let b: BiomeKind = dc_biome(dc, cx, cz)
+    let id: str = dc_biome_id(dc, cx, cz)
+    matcher_test_biome(m, id, b.code == 3u8, b.code == 4u8, b.code == 5u8, b.code == 6u8)
+}
+
 /// Generation timing and counter statistics for `/lostcities stats`.
 @derive(Copy, Eq)
 pub struct GenStats {
@@ -51,8 +59,22 @@ pub struct GenStats {
     pub blocks_written: u64
     /// Total loot chests queued.
     pub loot_chests: u64
-    /// Total spawners encountered.
+    /// Total surviving spawners encountered.
     pub spawners_placed: u64
+    /// Total spawners populated via `WorldWrite.set_spawner_entity`.
+    pub spawners_populated: u64
+    /// Total `TOP_LAYER_MODIFICATION` chunks written (spheres/monorails).
+    pub top_chunks: u64
+    /// Total `16x16x16` sections written via `WorldWrite.write_chunk_sections`.
+    pub sections_written: u64
+    /// Total sections flagged `SEC_FLAG_SYNC_POI`.
+    pub poi_sections: u64
+    /// Total non-op block-entity NBT payloads written during chunk gen.
+    pub nbt_written: u64
+    /// Total chunks skipped/avoided due to `StructureAvoidance`.
+    pub avoided_chunks: u64
+    /// Total unloaded-chunk columns sampled via `WorldRead.sample_gen_columns`.
+    pub sampled_cols: u64
     /// Total elapsed generation time in microseconds (when measured).
     pub total_us: u64
     /// Peak single-chunk generation time in microseconds.
@@ -62,7 +84,7 @@ pub struct GenStats {
 /// Returns zeroed `GenStats`.
 @budget(max_heap_allocs: 0)
 pub fn gen_stats_zero() -> GenStats {
-    GenStats { chunks: 0u64, city_chunks: 0u64, building_chunks: 0u64, blocks_written: 0u64, loot_chests: 0u64, spawners_placed: 0u64, total_us: 0u64, max_us: 0u64 }
+    GenStats { chunks: 0u64, city_chunks: 0u64, building_chunks: 0u64, blocks_written: 0u64, loot_chests: 0u64, spawners_placed: 0u64, spawners_populated: 0u64, top_chunks: 0u64, sections_written: 0u64, poi_sections: 0u64, nbt_written: 0u64, avoided_chunks: 0u64, sampled_cols: 0u64, total_us: 0u64, max_us: 0u64 }
 }
 
 /// City sphere descriptor (16- or 32-chunk grid, or predefined).
@@ -478,12 +500,24 @@ pub struct DimContext {
     pub hgrid_off_x: i32
     /// `HGRIDV1` primary Z offset.
     pub hgrid_off_z: i32
-    /// Optional deterministic height oracle (for tests and future `GAP-LC-02` batch sampling).
+    /// Deterministic height oracle (populated via `WorldRead.sample_gen_columns` or tests).
     pub height_oracle: Map<u64, i32>
-    /// Optional deterministic biome oracle (for tests and future `GAP-LC-02` batch sampling).
+    /// Deterministic biome-kind oracle (populated via `WorldRead.sample_gen_columns` or tests).
     pub biome_oracle: Map<u64, BiomeKind>
-    /// Optional deterministic avoided-structure chunk set (for tests and future `GAP-LC-06`).
+    /// Exact canonical biome ID overrides when distinct from `biome_kind_id`.
+    pub biome_id_oracle: Map<u64, str>
+    /// Direct avoided-structure chunk set (`StructureAvoidance.Result.DIRECT`).
     pub avoid_oracle: Set<u64>
+    /// Adjacent avoided-structure chunk set (`StructureAvoidance.Result.ADJACENT` transition ring).
+    pub avoid_adj_oracle: Set<u64>
+    /// Chunks already queried via `WorldRead.chunk_structure_refs`.
+    pub avoid_checked: Set<u64>
+    /// Whether `correct_terrain_shape` is suppressed on `direct_avoid` chunks.
+    pub avoid_flattening: bool
+    /// When `true`, record uncached `(cx, cz)` oracle reads into `oracle_misses`.
+    pub live_oracle: bool
+    /// Uncached chunk keys requested during a prefetch planning probe.
+    pub oracle_misses: Vec<u64>
     /// Bounded cache: sphere center chunk -> `CitySphere`.
     pub sphere_cache: Map<u64, CitySphere>
     /// Bounded cache: chunk -> `city_factor`.
@@ -580,7 +614,13 @@ pub fn dim_ctx_new(
         hgrid_off_x: ox, hgrid_off_z: oz,
         height_oracle: Map.new<u64, i32>(),
         biome_oracle: Map.new<u64, BiomeKind>(),
+        biome_id_oracle: Map.new<u64, str>(),
         avoid_oracle: Set.new<u64>(),
+        avoid_adj_oracle: Set.new<u64>(),
+        avoid_checked: Set.new<u64>(),
+        avoid_flattening: true,
+        live_oracle: false,
+        oracle_misses: Vec.new<u64>(),
         sphere_cache: Map.new<u64, CitySphere>(),
         factor_cache: Map.new<u64, f32>(),
         hw_cache: Map.new<u64, HighwayInfo>(),
@@ -620,6 +660,22 @@ pub fn dc_height(dc: DimContext, cx: i32, cz: i32) -> i32 {
 @budget(max_heap_allocs: 0)
 pub fn dc_biome(dc: DimContext, cx: i32, cz: i32) -> BiomeKind {
     dc.biome_oracle.lookup(pack_cc(cx, cz)) ?? BiomeKind { code: 0u8 }
+}
+
+/// Returns the exact canonical biome ID for chunk `(cx, cz)` when sampled, else `biome_kind_id`.
+pub fn dc_biome_id(dc: DimContext, cx: i32, cz: i32) -> str {
+    let k: u64 = pack_cc(cx, cz)
+    if dc.biome_id_oracle.lookup(k) is .Some(id) { return id }
+    biome_kind_id(dc.biome_oracle.lookup(k) ?? BiomeKind { code: 0u8 })
+}
+
+/// Records `(cx, cz)` in `dc.oracle_misses` when `dc.live_oracle` is active and the chunk is uncached.
+pub fn dc_note_need(mut dc: DimContext, cx: i32, cz: i32) {
+    if !dc.live_oracle { return }
+    let k: u64 = pack_cc(cx, cz)
+    if !dc.height_oracle.contains(k) && dc.oracle_misses.len() < 1024u64 {
+        dc.oracle_misses.push(k)
+    }
 }
 
 /// Returns `true` when the active profile uses city spheres (`Space`, `Spheres`, `CavernSpheres`).
@@ -1223,15 +1279,16 @@ pub fn get_city_factor(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32)
         }
     }
     if factor > 0.0001f32 {
+        dc_note_need(mut dc, cx, cz)
         let h: i32 = dc_height(dc, cx, cz)
         if h < c_minh || h > c_maxh { factor = 0.0f32 }
     }
     if factor > 0.0001f32 && dc.worldstyle_idx != NONE_U32 {
-        let bm: BiomeKind = dc_biome(dc, cx, cz)
+        dc_note_need(mut dc, cx, cz)
         let ws: view WorldStyleAsset = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) ?? return 0.0f32
         let i: u64 = 0u64
         while i < ws.biome_mults.len() {
-            if biome_matches(ws.biome_mults[i].biomes, bm) {
+            if biome_matches_dc(dc, ws.biome_mults[i].biomes, cx, cz) {
                 factor *= ws.biome_mults[i].multiplier
             }
             i += 1u64
@@ -1256,6 +1313,7 @@ pub fn get_city_factor(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32)
 
 /// Returns `true` when `(cx, cz)` is a raw city chunk (before structure avoidance).
 pub fn is_city_raw(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) -> bool {
+    dc_note_need(mut dc, cx, cz)
     if dc_biome(dc, cx, cz).code == 7u8 { return false }
     if dc_uses_spheres(dc) {
         if sphere_on_border(mut dc, reg, cx, cz) { return false }
@@ -1291,19 +1349,20 @@ pub fn get_city_level(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32) 
             if dist < 0.6f32 { return jrng_next_int(mut rng, 2i32) }
             return 0i32
         }
+        dc_note_need(mut dc, cx, cz)
         return level_for_height(dc.outside_profile, dc_height(dc, cx, cz))
     }
+    dc_note_need(mut dc, cx, cz)
     level_for_height(dc.profile, dc_height(dc, cx, cz))
 }
 
 priv fn pick_ws_citystyle(dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, mut rng: JavaRng) -> str {
     if dc.worldstyle_idx == NONE_U32 { return "citystyle_standard" }
     let ws: view WorldStyleAsset = reg.worldstyles.get_view(dc.worldstyle_idx.to_u64()) ?? return "citystyle_standard"
-    let bm: BiomeKind = dc_biome(dc, cx, cz)
     let total: f32 = 0.0f32
     let i: u64 = 0u64
     while i < ws.city_styles.len() {
-        if biome_matches(ws.city_styles[i].biomes, bm) { total += ws.city_styles[i].factor }
+        if biome_matches_dc(dc, ws.city_styles[i].biomes, cx, cz) { total += ws.city_styles[i].factor }
         i += 1u64
     }
     if total <= 0.0f32 { return "citystyle_standard" }
@@ -1311,7 +1370,7 @@ priv fn pick_ws_citystyle(dc: DimContext, reg: AssetRegistry, cx: i32, cz: i32, 
     let last: str = "citystyle_standard"
     i = 0u64
     while i < ws.city_styles.len() {
-        if biome_matches(ws.city_styles[i].biomes, bm) {
+        if biome_matches_dc(dc, ws.city_styles[i].biomes, cx, cz) {
             last = ws.city_styles[i].citystyle.clone()
             r -= ws.city_styles[i].factor
             if r <= 0.0f32 { return last }
@@ -1335,6 +1394,7 @@ pub fn get_city_style_idx(mut dc: DimContext, reg: AssetRegistry, cx: i32, cz: i
     if pi != NONE_U32 && !reg.predef_cities[pi.to_u64()].city_style.is_empty() {
         return find_citystyle_idx(reg, reg.predef_cities[pi.to_u64()].city_style)
     }
+    dc_note_need(mut dc, cx, cz)
     let name: str = pick_ws_citystyle(dc, reg, cx, cz, mut rng)
     find_citystyle_idx(reg, name)
 }

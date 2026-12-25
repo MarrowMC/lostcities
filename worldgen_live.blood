@@ -1,0 +1,655 @@
+namespace lostcities
+
+// Live host-backed worldgen oracles (GAP-LC-02 and GAP-LC-06):
+// - `BiomeCatalog`: maps `xxh64("ns:path", 0)` to canonical biome ID and `BiomeKind`
+//   using `Data.registry_ids("minecraft:worldgen/biome")` and `Data.tag_entries(TAG_KIND_BIOME, ...)`.
+// - `StructureAvoidSet`: resolves `#minecraft:village` and `ModConfig.avoid_structures`
+//   (including `#ns:path` datapack structure tags via `Data.read_data_resource`).
+// - Batched `WorldRead.sample_gen_columns` prefetch with miss-driven convergence so
+//   every pure planner query stays 100% generation-order-independent.
+// - `WorldRead.chunk_structure_refs` prefetch matching upstream `StructureAvoidance`.
+
+/// Maximum cached entries in `DimContext.height_oracle` before coordinated reset.
+pub const ORACLE_CACHE_CAP: u64 = 32768u64
+
+/// Maximum cached entries in `DimContext.avoid_checked` before coordinated reset.
+pub const AVOID_CACHE_CAP: u64 = 16384u64
+
+/// Lookup table mapping `xxh64("ns:path", 0)` biome hashes to IDs and `BiomeKind`.
+pub struct BiomeCatalog {
+    /// Whether live registry/tag data has been populated for `revision`.
+    pub ready: bool
+    /// `Data.data_revision()` when last populated.
+    pub revision: u64
+    /// Biome ID hash -> canonical `"ns:path"`.
+    pub names: Map<u64, str>
+    /// Biome ID hash -> compact `BiomeKind` classifier.
+    pub kinds: Map<u64, BiomeKind>
+}
+
+/// Classifies a canonical biome ID string into a `BiomeKind` using vanilla naming conventions.
+pub fn classify_biome_id(id: str) -> BiomeKind {
+    if id == "minecraft:the_void" || id.ends_with(":void") { return BiomeKind { code: 7u8 } }
+    if id == "minecraft:desert" || id.ends_with("_desert") { return BiomeKind { code: 1u8 } }
+    if id == "minecraft:badlands" || id.ends_with("_badlands") { return BiomeKind { code: 2u8 } }
+    if id.contains("deep_") && id.ends_with("ocean") { return BiomeKind { code: 4u8 } }
+    if id.ends_with("ocean") { return BiomeKind { code: 3u8 } }
+    if id.ends_with("river") { return BiomeKind { code: 5u8 } }
+    if id.ends_with("beach") || id == "minecraft:stony_shore" { return BiomeKind { code: 6u8 } }
+    BiomeKind { code: 0u8 }
+}
+
+priv fn bc_seed_one(mut bc: BiomeCatalog, id: str, code: u8) {
+    let h: u64 = prim.id_hash_full(id)
+    bc.names.insert(h, id.clone())
+    bc.kinds.insert(h, BiomeKind { code })
+}
+
+/// Creates a `BiomeCatalog` pre-seeded with core vanilla biomes (also usable in `SimHost`).
+pub fn biome_catalog_new() -> BiomeCatalog {
+    let bc: BiomeCatalog = BiomeCatalog {
+        ready: false,
+        revision: 0u64,
+        names: Map.new<u64, str>(),
+        kinds: Map.new<u64, BiomeKind>(),
+    }
+    bc_seed_one(mut bc, "minecraft:plains", 0u8)
+    bc_seed_one(mut bc, "minecraft:forest", 0u8)
+    bc_seed_one(mut bc, "minecraft:savanna", 0u8)
+    bc_seed_one(mut bc, "minecraft:taiga", 0u8)
+    bc_seed_one(mut bc, "minecraft:jungle", 0u8)
+    bc_seed_one(mut bc, "minecraft:desert", 1u8)
+    bc_seed_one(mut bc, "minecraft:badlands", 2u8)
+    bc_seed_one(mut bc, "minecraft:eroded_badlands", 2u8)
+    bc_seed_one(mut bc, "minecraft:wooded_badlands", 2u8)
+    bc_seed_one(mut bc, "minecraft:ocean", 3u8)
+    bc_seed_one(mut bc, "minecraft:warm_ocean", 3u8)
+    bc_seed_one(mut bc, "minecraft:lukewarm_ocean", 3u8)
+    bc_seed_one(mut bc, "minecraft:cold_ocean", 3u8)
+    bc_seed_one(mut bc, "minecraft:frozen_ocean", 3u8)
+    bc_seed_one(mut bc, "minecraft:deep_ocean", 4u8)
+    bc_seed_one(mut bc, "minecraft:deep_lukewarm_ocean", 4u8)
+    bc_seed_one(mut bc, "minecraft:deep_cold_ocean", 4u8)
+    bc_seed_one(mut bc, "minecraft:deep_frozen_ocean", 4u8)
+    bc_seed_one(mut bc, "minecraft:river", 5u8)
+    bc_seed_one(mut bc, "minecraft:frozen_river", 5u8)
+    bc_seed_one(mut bc, "minecraft:beach", 6u8)
+    bc_seed_one(mut bc, "minecraft:snowy_beach", 6u8)
+    bc_seed_one(mut bc, "minecraft:stony_shore", 6u8)
+    bc_seed_one(mut bc, "minecraft:the_void", 7u8)
+    bc
+}
+
+priv fn bc_apply_tag(mut bc: BiomeCatalog, tag_id: str, code: u8) needs { marrow.Data } {
+    let th: u64 = prim.id_hash_full(tag_id)
+    let empty: [u64; 0] = []
+    let need: i64 = marrow.Data.tag_entries(marrow.TAG_KIND_BIOME, th, mut empty)
+    if need <= 0i64 || need > 4096i64 { return }
+    let buf: Vec<u64> = Vec.filled<u64>(need.to_u64(), 0u64)
+    let got: i64 = marrow.Data.tag_entries(marrow.TAG_KIND_BIOME, th, mut buf.view_of_mut())
+    if got <= 0i64 { return }
+    let n: u64 = if got > need { need.to_u64() } else { got.to_u64() }
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = buf[i]
+        if h != 0u64 {
+            bc.kinds.insert(h, BiomeKind { code })
+        }
+        i += 1u64
+    }
+}
+
+/// Populates `bc` from the active world's `minecraft:worldgen/biome` registry and biome tags.
+pub fn biome_catalog_refresh_live(mut bc: BiomeCatalog, rev: u64) needs { marrow.Data } {
+    if bc.ready && (rev == 0u64 || bc.revision == rev) { return }
+    let rh: u64 = prim.id_hash_full("minecraft:worldgen/biome")
+    let empty: [u8; 0] = []
+    let need: i64 = marrow.Data.registry_ids(rh, mut empty)
+    let got_reg: bool = false
+    if need > 0i64 && need <= 1_048_576i64 {
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        let got: i64 = marrow.Data.registry_ids(rh, mut buf.view_of_mut())
+        if got > 0i64 && got <= need {
+            let txt: str = std.text.from_utf8_slice(buf[0u64..got.to_u64()]) ?? ""
+            let lines: Vec<str> = txt.lines()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let id: str = lines[i].trim()
+                if !id.is_empty() {
+                    let h: u64 = prim.id_hash_full(id)
+                    let bk: BiomeKind = classify_biome_id(id)
+                    bc.names.insert(h, move id)
+                    bc.kinds.insert(h, bk)
+                    got_reg = true
+                }
+                i += 1u64
+            }
+        }
+    }
+    // Apply authoritative biome tags (broader tags first, more specific tags override).
+    bc_apply_tag(mut bc, "minecraft:is_beach", 6u8)
+    bc_apply_tag(mut bc, "minecraft:is_river", 5u8)
+    bc_apply_tag(mut bc, "minecraft:is_ocean", 3u8)
+    bc_apply_tag(mut bc, "minecraft:is_deep_ocean", 4u8)
+    bc_apply_tag(mut bc, "minecraft:is_badlands", 2u8)
+    bc_apply_tag(mut bc, "c:is_desert", 1u8)
+    bc_apply_tag(mut bc, "c:is_void", 7u8)
+    if got_reg {
+        bc.ready = true
+        bc.revision = rev
+    }
+}
+
+/// Resolves a biome hash to `(BiomeKind, canonical_id)`.
+pub fn biome_catalog_lookup(bc: BiomeCatalog, h: u64) -> (BiomeKind, str) {
+    if h == 0u64 { return (BiomeKind { code: 0u8 }, "minecraft:plains") }
+    let bk: BiomeKind = bc.kinds.lookup(h) ?? BiomeKind { code: 0u8 }
+    let nm: str = bc.names.lookup(h) ?? biome_kind_id(bk)
+    (bk, nm)
+}
+
+/// Pre-hashed structure-avoidance configuration matching upstream `StructureAvoidance`.
+pub struct StructureAvoidSet {
+    /// `xxh64` hashes of `#minecraft:village` structures.
+    pub villages: Set<u64>
+    /// `xxh64` hashes of `ModConfig.avoid_structures` entries (including expanded `#` tags).
+    pub structures: Set<u64>
+    /// Human-readable names for diagnostic logging.
+    pub names: Map<u64, str>
+    /// Whether `avoid_villages` is enabled.
+    pub avoid_villages: bool
+    /// Whether `avoid_villages_adjacent` is enabled.
+    pub avoid_villages_adj: bool
+    /// Whether `avoid_structures_adjacent` is enabled.
+    pub avoid_structures_adj: bool
+    /// Whether `avoid_flattening` is enabled (also keeps a 1-chunk transition ring city-free).
+    pub avoid_flattening: bool
+}
+
+priv fn add_struct_id(mut set: Set<u64>, mut names: Map<u64, str>, raw: str) {
+    let id: str = raw.trim()
+    if id.is_empty() || id.starts_with("#") { return }
+    let full: str = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+    let h: u64 = prim.id_hash_full(full)
+    let _ = set.insert(h)
+    names.insert(h, move full)
+}
+
+/// Builds a `StructureAvoidSet` from `cfg` using the 5 vanilla `26.4.1` `#minecraft:village` IDs.
+pub fn structure_avoid_from_config(cfg: ModConfig) -> StructureAvoidSet {
+    let villages: Set<u64> = Set.new<u64>()
+    let structures: Set<u64> = Set.new<u64>()
+    let names: Map<u64, str> = Map.new<u64, str>()
+    add_struct_id(mut villages, mut names, "minecraft:village_plains")
+    add_struct_id(mut villages, mut names, "minecraft:village_desert")
+    add_struct_id(mut villages, mut names, "minecraft:village_savanna")
+    add_struct_id(mut villages, mut names, "minecraft:village_snowy")
+    add_struct_id(mut villages, mut names, "minecraft:village_taiga")
+    let i: u64 = 0u64
+    while i < cfg.avoid_structures.len() {
+        let s: str = cfg.avoid_structures[i].trim()
+        if !s.is_empty() && !s.starts_with("#") {
+            add_struct_id(mut structures, mut names, s)
+        }
+        i += 1u64
+    }
+    StructureAvoidSet {
+        villages: move villages,
+        structures: move structures,
+        names: move names,
+        avoid_villages: cfg.avoid_villages,
+        avoid_villages_adj: cfg.avoid_villages_adjacent,
+        avoid_structures_adj: cfg.avoid_structures_adjacent,
+        avoid_flattening: cfg.avoid_flattening,
+    }
+}
+
+priv fn expand_structure_tag_live(mut set: Set<u64>, mut names: Map<u64, str>, tag_ref: str, depth: u32) needs { marrow.Data } {
+    if depth > 4u32 { return }
+    let t: str = if tag_ref.starts_with("#") { tag_ref[1u64..tag_ref.len()].clone() } else { tag_ref.clone() }
+    let col: u64 = t.find(":") ?? t.len()
+    let ns: str = if col < t.len() { t[0u64..col].clone() } else { "minecraft" }
+    let path: str = if col < t.len() { t[col + 1u64..t.len()].clone() } else { t }
+    if path.is_empty() { return }
+    let res_id: str = "$ns:tags/worldgen/structure/$path.json"
+    let empty: [u8; 0] = []
+    let layer: u32 = 0u32
+    while layer < 8u32 {
+        let need: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, res_id, layer, mut empty)
+        if need <= 0i64 || need > 262_144i64 { break }
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, res_id, layer, mut buf.view_of_mut())
+        if got <= 0i64 || got > need { break }
+        let txt: str = std.text.from_utf8_slice(buf[0u64..got.to_u64()]) ?? ""
+        let doc: JsonDoc = json_parse(txt)
+        if doc.err.is_empty() && doc.root != NONE_U32 {
+            let rep_i: u32 = j_field(doc, doc.root, "replace")
+            if (j_bool(doc, rep_i) ?? false) {
+                set = Set.new<u64>()
+            }
+            let vals: u32 = j_field(doc, doc.root, "values")
+            let n: u64 = j_arr_len(doc, vals)
+            let i: u64 = 0u64
+            while i < n {
+                let el: u32 = j_arr_get(doc, vals, i)
+                let entry: str = match j_str(doc, el) {
+                    .Some(s) => s,
+                    .None => j_str(doc, j_field(doc, el, "id")) ?? "",
+                }
+                if !entry.is_empty() {
+                    if entry.starts_with("#") {
+                        expand_structure_tag_live(mut set, mut names, entry, depth + 1u32)
+                    } else {
+                        add_struct_id(mut set, mut names, entry)
+                    }
+                }
+                i += 1u64
+            }
+        }
+        layer += 1u32
+    }
+}
+
+/// Builds a `StructureAvoidSet` from `cfg` and merges stacked datapack structure-tag JSONs.
+pub fn structure_avoid_load_live(cfg: ModConfig) -> StructureAvoidSet needs { marrow.Data } {
+    let sa: StructureAvoidSet = structure_avoid_from_config(cfg)
+    if cfg.avoid_villages {
+        expand_structure_tag_live(mut sa.villages, mut sa.names, "#minecraft:village", 0u32)
+    }
+    let i: u64 = 0u64
+    while i < cfg.avoid_structures.len() {
+        let s: str = cfg.avoid_structures[i].trim()
+        if s.starts_with("#") {
+            expand_structure_tag_live(mut sa.structures, mut sa.names, s, 0u32)
+        }
+        i += 1u64
+    }
+    sa
+}
+
+/// Returns `true` when any structure-avoidance rule is active.
+pub fn structure_avoid_enabled(sa: StructureAvoidSet) -> bool {
+    (sa.avoid_villages && !sa.villages.is_empty()) || !sa.structures.is_empty()
+}
+
+/// Batch-samples uncached chunk keys via `WorldRead.sample_gen_columns` (`OCEAN_FLOOR_WG`, chunk center `+8`).
+/// Matches upstream `LostCityTerrainFeature.java:961` (`getFirstFreeHeight(cx + 8, cz + 8, OCEAN_FLOOR_WG)`).
+/// Always inserts an entry for every requested key so miss-driven prefetch converges even when a host
+/// returns `0` (for example under `SimHost` or `marrow fuzz`).
+pub fn sample_chunk_keys_live(mut dc: DimContext, bc: BiomeCatalog, keys: [u64]) -> u32 needs { marrow.WorldRead } {
+    if keys.is_empty() { return 0u32 }
+    if dc.height_oracle.len() >= ORACLE_CACHE_CAP {
+        dc.height_oracle = Map.new<u64, i32>()
+        dc.biome_oracle = Map.new<u64, BiomeKind>()
+        dc.biome_id_oracle = Map.new<u64, str>()
+        dim_ctx_clear_caches(mut dc)
+    }
+    let coords: Vec<i32> = Vec.with_capacity<i32>(512u64)
+    let batch_keys: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    let out: Vec<marrow.GenColumnSample> = Vec.filled<marrow.GenColumnSample>(256u64, marrow.gen_column_sample_empty())
+    let seen: Set<u64> = Set.new<u64>()
+    let total_sampled: u32 = 0u32
+    let i: u64 = 0u64
+    while i <= keys.len() {
+        let flush_now: bool = i == keys.len() || batch_keys.len() == marrow.GEN_SAMPLE_MAX_COLUMNS
+        if !flush_now {
+            let k: u64 = keys[i]
+            if !dc.height_oracle.contains(k) && !seen.contains(k) {
+                let _ = seen.insert(k)
+                let (cx, cz) = unpack_cc(k)
+                // Guard against i32 overflow on extreme fuzz coordinates.
+                if cx >= -1_875_000i32 && cx <= 1_875_000i32 && cz >= -1_875_000i32 && cz <= 1_875_000i32 {
+                    batch_keys.push(k)
+                    coords.push(cx * 16i32 + 8i32)
+                    coords.push(cz * 16i32 + 8i32)
+                } else {
+                    dc.height_oracle.insert(k, dc.profile.groundlevel)
+                    dc.biome_oracle.insert(k, BiomeKind { code: 0u8 })
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if !batch_keys.is_empty() {
+            let bn: u64 = batch_keys.len()
+            let got: u32 = marrow.WorldRead.sample_gen_columns(
+                dc.dim,
+                marrow.HEIGHTMAP_OCEAN_FLOOR_WG,
+                0u8,
+                coords.view_of(),
+                mut out.view_of_mut(),
+            )
+            let j: u64 = 0u64
+            while j < bn {
+                let k: u64 = batch_keys[j]
+                if j < got.to_u64() {
+                    let s: marrow.GenColumnSample = out[j]
+                    let (bk, bid) = biome_catalog_lookup(bc, s.biome_hash)
+                    dc.height_oracle.insert(k, s.height)
+                    dc.biome_oracle.insert(k, bk)
+                    if s.biome_hash != 0u64 && bid != biome_kind_id(bk) {
+                        dc.biome_id_oracle.insert(k, move bid)
+                    }
+                    total_sampled += 1u32
+                } else {
+                    dc.height_oracle.insert(k, dc.profile.groundlevel)
+                    dc.biome_oracle.insert(k, BiomeKind { code: 0u8 })
+                }
+                j += 1u64
+            }
+            batch_keys.clear()
+            coords.clear()
+        }
+        if i == keys.len() { break }
+    }
+    dc.stats.sampled_cols += total_sampled.to_u64()
+    total_sampled
+}
+
+/// Prefetches a square ring/box `[cx - r ..= cx + r, cz - r ..= cz + r]` of column samples.
+pub fn prefetch_box_oracles(mut dc: DimContext, bc: BiomeCatalog, cx: i32, cz: i32, r: i32) needs { marrow.WorldRead } {
+    let rr: i32 = clamp_i32(r, 0i32, 24i32)
+    let want: Vec<u64> = Vec.new<u64>()
+    let dx: i32 = -rr
+    while dx <= rr {
+        let dz: i32 = -rr
+        while dz <= rr {
+            let k: u64 = pack_cc(cx + dx, cz + dz)
+            if !dc.height_oracle.contains(k) { want.push(k) }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    if !want.is_empty() {
+        let _ = sample_chunk_keys_live(mut dc, bc, want.view_of())
+    }
+}
+
+/// Prefetches all unloaded-chunk heights and noise biomes needed to plan and generate `(cx, cz)`.
+/// Seeds the local `7x7` neighborhood, enclosing `multi` and `scattered` cells, and active sphere
+/// center, then runs up to 4 miss-driven planning rounds so distant `INTERV1`, `Railway`, and
+/// `Bridge` queries are also sampled before `generate_chunk_raw` runs.
+pub fn prefetch_chunk_oracles(mut dc: DimContext, reg: AssetRegistry, bc: BiomeCatalog, cx: i32, cz: i32) needs { marrow.WorldRead } {
+    dc.live_oracle = true
+    let want: Vec<u64> = Vec.new<u64>()
+    let dx: i32 = -3i32
+    while dx <= 3i32 {
+        let dz: i32 = -3i32
+        while dz <= 3i32 {
+            let k: u64 = pack_cc(cx + dx, cz + dz)
+            if !dc.height_oracle.contains(k) { want.push(k) }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    if dc.worldstyle_idx != NONE_U32 {
+        let asz: i32 = clamp_i32(reg.worldstyles[dc.worldstyle_idx.to_u64()].multi.area_size, 1i32, 16i32)
+        let mcx: i32 = floor_div_i32(cx, asz) * asz
+        let mcz: i32 = floor_div_i32(cz, asz) * asz
+        let mx: i32 = 0i32
+        while mx < asz {
+            let mz: i32 = 0i32
+            while mz < asz {
+                let k: u64 = pack_cc(mcx + mx, mcz + mz)
+                if !dc.height_oracle.contains(k) { want.push(k) }
+                mz += 1i32
+            }
+            mx += 1i32
+        }
+        let ssz: i32 = clamp_i32(reg.worldstyles[dc.worldstyle_idx.to_u64()].scattered.area_size, 1i32, 16i32)
+        let scx: i32 = floor_div_i32(cx, ssz) * ssz
+        let scz: i32 = floor_div_i32(cz, ssz) * ssz
+        let sx: i32 = 0i32
+        while sx < ssz {
+            let sz: i32 = 0i32
+            while sz < ssz {
+                let k: u64 = pack_cc(scx + sx, scz + sz)
+                if !dc.height_oracle.contains(k) { want.push(k) }
+                sz += 1i32
+            }
+            sx += 1i32
+        }
+    }
+    if dc_uses_spheres(dc) {
+        let sp: CitySphere = get_city_sphere(mut dc, reg, cx, cz)
+        if sp.enabled {
+            let k: u64 = pack_cc(sp.center_cx, sp.center_cz)
+            if !dc.height_oracle.contains(k) { want.push(k) }
+        }
+    }
+    if !want.is_empty() {
+        let _ = sample_chunk_keys_live(mut dc, bc, want.view_of())
+    }
+
+    let round: i32 = 0i32
+    while round < 4i32 {
+        dc.oracle_misses.clear()
+        let info: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+        let nx: i32 = -1i32
+        while nx <= 1i32 {
+            let nz: i32 = -1i32
+            while nz <= 1i32 {
+                if nx != 0i32 || nz != 0i32 {
+                    let _ = get_building_info(mut dc, reg, cx + nx, cz + nz)
+                }
+                nz += 1i32
+            }
+            nx += 1i32
+        }
+        if !info.is_city {
+            let _ = get_bridge_part(mut dc, reg, info, .X)
+            let _ = get_bridge_part(mut dc, reg, info, .Z)
+        }
+        if dc.oracle_misses.is_empty() { break }
+        let misses: Vec<u64> = Vec.with_capacity<u64>(dc.oracle_misses.len())
+        let mi: u64 = 0u64
+        while mi < dc.oracle_misses.len() {
+            misses.push(dc.oracle_misses[mi])
+            mi += 1u64
+        }
+        dc.oracle_misses.clear()
+        let _ = sample_chunk_keys_live(mut dc, bc, misses.view_of())
+        // Drop transient planner caches that may have observed fallback values during the miss round.
+        dim_ctx_clear_caches(mut dc)
+        round += 1i32
+    }
+}
+
+/// Queries `WorldRead.chunk_structure_refs` across `[cx - 3 ..= cx + 3, cz - 3 ..= cz + 3]`
+/// (strictly inside `generateFeatures`'s `WorldGenRegion` radius) and populates `dc.avoid_oracle`
+/// (direct) and `dc.avoid_adj_oracle` (1-chunk transition/adjacent ring). Returns the first newly
+/// matched structure name (empty if none).
+pub fn prefetch_structure_avoidance(mut dc: DimContext, sa: StructureAvoidSet, cx: i32, cz: i32) -> str needs { marrow.WorldRead } {
+    dc.avoid_flattening = sa.avoid_flattening
+    if !structure_avoid_enabled(sa) { return "" }
+    if dc.avoid_checked.len() >= AVOID_CACHE_CAP {
+        dc.avoid_checked = Set.new<u64>()
+        dc.avoid_oracle = Set.new<u64>()
+        dc.avoid_adj_oracle = Set.new<u64>()
+        dc.chars_cache = Map.new<u64, ChunkChars>()
+        dc.bi_cache = Map.new<u64, BuildingInfo>()
+    }
+    let has_structs: bool = !sa.structures.is_empty()
+    let terrain_tr: bool = sa.avoid_flattening && (sa.avoid_villages || has_structs)
+    let vil_adj: bool = terrain_tr || sa.avoid_villages_adj
+    let str_adj: bool = terrain_tr || sa.avoid_structures_adj
+    let refs: [u64; 64] = [0u64; 64]
+    let changed: bool = false
+    let first_hit: str = ""
+    let dx: i32 = -3i32
+    while dx <= 3i32 {
+        let dz: i32 = -3i32
+        while dz <= 3i32 {
+            let qx: i32 = cx + dx
+            let qz: i32 = cz + dz
+            let qk: u64 = pack_cc(qx, qz)
+            if !dc.avoid_checked.contains(qk) {
+                let _ = dc.avoid_checked.insert(qk)
+                let n: u32 = marrow.WorldRead.chunk_structure_refs(dc.dim, qx, qz, mut refs)
+                let hit_vil: bool = false
+                let hit_str: bool = false
+                let hit_hash: u64 = 0u64
+                let i: u64 = 0u64
+                while i < n.to_u64() && i < 64u64 {
+                    let h: u64 = refs[i]
+                    if sa.avoid_villages && sa.villages.contains(h) {
+                        hit_vil = true
+                        if hit_hash == 0u64 { hit_hash = h }
+                    }
+                    if has_structs && sa.structures.contains(h) {
+                        hit_str = true
+                        if hit_hash == 0u64 { hit_hash = h }
+                    }
+                    i += 1u64
+                }
+                if hit_vil || hit_str {
+                    if !dc.avoid_oracle.contains(qk) {
+                        let _ = dc.avoid_oracle.insert(qk)
+                        changed = true
+                        if first_hit.is_empty() {
+                            first_hit = sa.names.lookup(hit_hash) ?? "structure#$hit_hash"
+                        }
+                    }
+                    let mark_adj: bool = (hit_vil && vil_adj) || (hit_str && str_adj)
+                    if mark_adj {
+                        let ax: i32 = -1i32
+                        while ax <= 1i32 {
+                            let az: i32 = -1i32
+                            while az <= 1i32 {
+                                if ax != 0i32 || az != 0i32 {
+                                    let ak: u64 = pack_cc(qx + ax, qz + az)
+                                    if !dc.avoid_adj_oracle.contains(ak) {
+                                        let _ = dc.avoid_adj_oracle.insert(ak)
+                                        changed = true
+                                    }
+                                }
+                                az += 1i32
+                            }
+                            ax += 1i32
+                        }
+                    }
+                }
+            }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    if changed {
+        dc.chars_cache = Map.new<u64, ChunkChars>()
+        dc.bi_cache = Map.new<u64, BuildingInfo>()
+    }
+    first_hit
+}
+
+/// Returns `true` when `name` is a safe `[a-z0-9_-]{1,48}` filename stem (not empty, no traversal,
+/// and not a Windows reserved device name).
+pub fn is_safe_export_stem(name: str) -> bool {
+    if name.is_empty() || !is_valid_profile_name(name) { return false }
+    if name == "con" || name == "prn" || name == "aux" || name == "nul" { return false }
+    if name.len() == 4u64 && (name.starts_with("com") || name.starts_with("lpt")) {
+        let c: u8 = name.byte(3u64)
+        if c >= '1' && c <= '9' { return false }
+    }
+    true
+}
+
+/// Converts a canonical part ID (for example `"lostcities:building1_1"` or `"custom_-1_2"`) into a safe stem.
+pub fn sanitize_part_stem(raw: str) -> str {
+    let col: u64 = raw.find(":") ?? raw.len()
+    let tail: str = if col < raw.len() { raw[col + 1u64..raw.len()].clone() } else { raw.clone() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    let i: u64 = 0u64
+    while i < tail.len() && out.len() < 48u64 {
+        let c: u8 = tail.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            out.push(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push(c + 32u8)
+        } else {
+            out.push('_')
+        }
+        i += 1u64
+    }
+    let s: str = std.text.from_utf8_slice(out.view_of()) ?? ""
+    if is_safe_export_stem(s) { s } else { "part_export" }
+}
+
+/// Loads user-authored and `/lostcities saveprofile` JSON profiles from
+/// `<gameDir>/config/lostcities/profiles/*.json` via sandboxed `marrow.Files`.
+/// Returns the number of valid profiles loaded.
+pub fn load_disk_profiles_live(mut profs: ProfileRegistry) -> u32 needs { marrow.Files } {
+    let empty: [u8; 0] = []
+    let need: i64 = marrow.Files.list("profiles", mut empty)
+    if need <= 0i64 || need > 524_288i64 { return 0u32 }
+    let lbuf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Files.list("profiles", mut lbuf.view_of_mut())
+    if got <= 0i64 || got > need { return 0u32 }
+    let listing: str = std.text.from_utf8_slice(lbuf[0u64..got.to_u64()]) ?? ""
+    let lines: Vec<str> = listing.lines()
+    let loaded: u32 = 0u32
+    let i: u64 = 0u64
+    while i < lines.len() && loaded < 256u32 {
+        let line: str = lines[i]
+        if line.starts_with("f\t") {
+            let cols: Vec<str> = line.split("\t")
+            if cols.len() >= 4u64 {
+                let fname: str = cols[3u64].trim()
+                if fname.len() > 5u64 && fname.ends_with(".json") {
+                    let stem: str = fname[0u64..fname.len() - 5u64].clone()
+                    if is_safe_export_stem(stem) {
+                        let rel: str = "profiles/$fname"
+                        let rneed: i64 = marrow.Files.read(rel, mut empty)
+                        if rneed > 0i64 && rneed.to_u64() <= MAX_PROFILE_JSON_BYTES {
+                            let rbuf: Vec<u8> = Vec.filled<u8>(rneed.to_u64(), 0u8)
+                            let rgot: i64 = marrow.Files.read(rel, mut rbuf.view_of_mut())
+                            if rgot == rneed {
+                                let txt: str = std.text.from_utf8_slice(rbuf.view_of()) ?? ""
+                                if profile_from_json(stem, txt) is .Some(p) {
+                                    p.is_public = true
+                                    profiles_put(mut profs, move p)
+                                    loaded += 1u32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    loaded
+}
+
+/// Writes a profile JSON atomically to `<gameDir>/config/lostcities/profiles/<name>.json`.
+/// Returns `marrow.FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code.
+pub fn save_disk_profile_live(name: str, json: str) -> i32 needs { marrow.Files } {
+    if !is_safe_export_stem(name) { return marrow.FILES_EXPORT_ERR_BAD_PATH }
+    marrow.Files.write_config_json("profiles/$name.json", json)
+}
+
+/// Writes an exported part JSON atomically to `<gameDir>/exports/lostcities/<subdir>/<name>.json`.
+/// Returns `marrow.FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code.
+pub fn save_exported_part_live(subdir: str, name: str, json: str) -> i32 needs { marrow.Files } {
+    if !is_safe_export_stem(name) { return marrow.FILES_EXPORT_ERR_BAD_PATH }
+    let rel: str = if subdir.is_empty() { "$name.json" } else { "$subdir/$name.json" }
+    marrow.Files.write_export(rel, json)
+}
+
+/// Builds the retained `CreateWorldScreen` `More` tab `"Cities"` button spec (`GAP-LC-03`).
+pub fn build_cities_menu_button_spec(active_profile: str, action_id: u32) -> marrow.MenuButtonSpec {
+    let label: str = if active_profile.is_empty() { "Cities" } else { "Cities: $active_profile" }
+    marrow.MenuButtonSpec {
+        id_hash: prim.id_hash_full("lostcities:create_world_cities"),
+        target: marrow.MENU_TARGET_CREATE_WORLD_MORE,
+        placement: marrow.MENU_PLACE_FULL_ROW_AFTER_ICONS,
+        show_badge: false,
+        open_screen_id: SCREEN_ID_CONFIG,
+        action_id,
+        anchor_key: "",
+        label: move label,
+        tooltip: "Configure The Lost Cities profile for this world",
+        sprite_enabled: "lostcities:icon/cities",
+        sprite_disabled: "",
+        sprite_focused: "",
+    }
+}

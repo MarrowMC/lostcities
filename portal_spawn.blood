@@ -115,13 +115,139 @@ pub fn read_dim_name(dim: i32) -> str needs { marrow.WorldRead } {
     else { "" }
 }
 
+/// Maximum safe floor Y for `cavern` spawns (keeps head below the Y=127 roof, matching `CavernSpawn.java`).
+pub const CAVERN_MAX_FLOOR_Y: i32 = 124i32
+
+/// Returns `true` when `p` requires `SphereSpawn` interior placement (matching `SphereSpawn.usesInterior`).
+pub fn profile_uses_sphere_interior_spawn(p: LostCityProfile) -> bool {
+    (profile_is_void_spheres(p) || profile_is_space(p))
+        && p.spawn_biome.is_empty()
+        && p.spawn_city.is_empty()
+        && !p.spawn_sphere.is_empty()
+        && p.spawn_sphere != "<out>"
+}
+
+/// Returns `true` when `p` configures any initial world-spawn constraint or enclosed/floating landscape.
+pub fn profile_needs_initial_spawn(p: LostCityProfile) -> bool {
+    !p.spawn_biome.is_empty()
+        || !p.spawn_city.is_empty()
+        || !p.spawn_sphere.is_empty()
+        || p.spawn_not_in_building
+        || p.force_spawn_in_building
+        || !p.force_spawn_buildings.is_empty()
+        || !p.force_spawn_parts.is_empty()
+        || profile_is_cavern(p)
+        || profile_is_space(p)
+        || profile_is_void_spheres(p)
+        || profile_is_floating(p)
+}
+
+/// Returns `true` when `PlayerSpawnFinder.findSpawn` must be overridden so vanilla does not place
+/// the player on top of a cavern roof, glass biosphere dome, or over void.
+pub fn profile_needs_find_spawn_override(p: LostCityProfile) -> bool {
+    profile_is_cavern(p) || profile_uses_sphere_interior_spawn(p) || profile_is_floating(p)
+}
+
+priv fn is_safe_spawn_feet_live(mut st: StateTable, dim: i32, x: i32, feet_y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let fl: u32 = marrow.WorldRead.get_block(dim, x, feet_y - 1i32, z)
+    let f0: u32 = marrow.WorldRead.get_block(dim, x, feet_y, z)
+    let f1: u32 = marrow.WorldRead.get_block(dim, x, feet_y + 1i32, z)
+    if fl == marrow.BLOCK_UNLOADED || f0 == marrow.BLOCK_UNLOADED || f1 == marrow.BLOCK_UNLOADED { return false }
+    if fl == st.bedrock { return false }
+    st_ensure_classified_live(mut st, fl)
+    st_ensure_classified_live(mut st, f0)
+    st_ensure_classified_live(mut st, f1)
+    if (st_flags(st, fl) & SF_FULL_SOLID) == 0u16 { return false }
+    if !st_is_air(st, f0) || !st_is_air(st, f1) { return false }
+    let base: str = st.id_to_base.lookup(fl) ?? ""
+    base != "minecraft:bedrock" && base != "minecraft:magma_block"
+}
+
+priv fn find_safe_in_col_live(mut st: StateTable, dim: i32, x: i32, z: i32, min_floor: i32, max_floor: i32, pref_floor: i32) -> Option<i32> needs { marrow.WorldRead } {
+    if min_floor > max_floor { return .None }
+    let start: i32 = clamp_i32(pref_floor, min_floor, max_floor)
+    let y: i32 = start
+    while y <= max_floor {
+        if is_safe_spawn_feet_live(mut st, dim, x, y + 1i32, z) { return .Some(y + 1i32) }
+        y += 1i32
+    }
+    y = start - 1i32
+    while y >= min_floor {
+        if is_safe_spawn_feet_live(mut st, dim, x, y + 1i32, z) { return .Some(y + 1i32) }
+        y -= 1i32
+    }
+    .None
+}
+
+/// Resolves a safe `(x, feet_y, z)` inside a cavern, glass sphere interior, or floating city for
+/// `WORLD_SPAWN_FIND` (matching upstream `CavernSpawn` and `SphereSpawn`, spiral radius `0..=16`).
+pub fn resolve_find_spawn_live(mut dc: DimContext, reg: AssetRegistry, mut st: StateTable, in_x: i32, in_y: i32, in_z: i32) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let is_cav: bool = profile_is_cavern(dc.profile)
+    let is_sph: bool = profile_uses_sphere_interior_spawn(dc.profile)
+    let is_flt: bool = profile_is_floating(dc.profile)
+    if !is_cav && !is_sph && !is_flt { return .None }
+    let cx: i32 = floor_div_i32(in_x, 16i32)
+    let cz: i32 = floor_div_i32(in_z, 16i32)
+    let bi: BuildingInfo = get_building_info(mut dc, reg, cx, cz)
+    let pref: i32 = bi_city_ground(bi)
+    let max_y_excl: i32 = dc.min_y + dc.height
+    let sp: CitySphere = if is_sph { get_city_sphere(mut dc, reg, cx, cz) } else {
+        CitySphere { enabled: false, center_cx: 0i32, center_cz: 0i32, pos_x: 0i32, pos_y: 0i32, pos_z: 0i32, radius: 0.0f32, mono_mask: 0u8 }
+    }
+    if marrow.WorldRead.is_loaded(dc.dim, cx, cz) {
+        let r: i32 = 0i32
+        while r <= 16i32 {
+            let dx: i32 = -r
+            while dx <= r {
+                let dz: i32 = -r
+                while dz <= r {
+                    if abs_i32(dx) == r || abs_i32(dz) == r {
+                        let x: i32 = in_x + dx
+                        let z: i32 = in_z + dz
+                        let min_fl: i32 = dc.min_y + 1i32
+                        let max_fl: i32 = max_y_excl - 3i32
+                        let ok_col: bool = true
+                        if is_cav {
+                            max_fl = min_i32(max_fl, CAVERN_MAX_FLOOR_Y)
+                        } else if is_sph && sp.enabled {
+                            let ir: i32 = sp.radius.to_i32() - 3i32
+                            let hsq: f64 = (ir * ir).to_f64() - sq_dist_2d(sp.pos_x, sp.pos_z, x, z)
+                            if ir <= 0i32 || hsq < 0.0f64 {
+                                ok_col = false
+                            } else {
+                                let reach: i32 = std.f64.sqrt(hsq).to_i32()
+                                min_fl = max_i32(min_fl, sp.pos_y - reach)
+                                max_fl = min_i32(max_fl, sp.pos_y + reach - 2i32)
+                            }
+                        }
+                        if ok_col {
+                            if find_safe_in_col_live(mut st, dc.dim, x, z, min_fl, max_fl, pref) is .Some(fy) {
+                                return .Some((x, fy, z))
+                            }
+                        }
+                    }
+                    dz += 1i32
+                }
+                dx += 1i32
+            }
+            r += 1i32
+        }
+    }
+    // Chunk not yet mirrored/loaded: place at deterministic city ground inside the roof/dome.
+    let fy: i32 = clamp_i32(pref + 1i32, dc.min_y + 2i32, if is_cav { min_i32(max_y_excl - 2i32, CAVERN_MAX_FLOOR_Y + 1i32) } else { max_y_excl - 2i32 })
+    let _ = in_y
+    .Some((in_x, fy, in_z))
+}
+
 /// Finds a deterministic safe spawn chunk `(cx, cz, y)` matching `dc.profile`'s spawn constraints.
 pub fn find_safe_spawn_chunk(mut dc: DimContext, reg: AssetRegistry) -> Option<(i32, i32, i32)> {
     let p: LostCityProfile = profile_clone(dc.profile)
     let max_attempts: i32 = clamp_i32(p.spawn_check_attempts, 1i32, 4096i32)
+    let base_r: i32 = clamp_i32(p.spawn_check_radius / 16i32, 16i32, 48i32)
+    let max_r: i32 = if p.spawn_radius_increase > 0i32 { 48i32 } else { max_i32(base_r, 32i32) }
     let checked: i32 = 0i32
     let r: i32 = 0i32
-    while r < 48i32 && checked < max_attempts {
+    while r < max_r && checked < max_attempts {
         let x: i32 = -r
         while x <= r && checked < max_attempts {
             let z: i32 = -r
@@ -130,7 +256,9 @@ pub fn find_safe_spawn_chunk(mut dc: DimContext, reg: AssetRegistry) -> Option<(
                     checked += 1i32
                     if spawn_chunk_ok(mut dc, reg, p, x, z) {
                         let bi: BuildingInfo = get_building_info(mut dc, reg, x, z)
-                        return .Some((x, z, bi_city_ground(bi) + 2i32))
+                        let sy: i32 = bi_city_ground(bi) + 1i32
+                        let max_sy: i32 = if profile_is_cavern(p) { min_i32(dc.min_y + dc.height - 2i32, CAVERN_MAX_FLOOR_Y + 1i32) } else { dc.min_y + dc.height - 2i32 }
+                        return .Some((x, z, clamp_i32(sy, dc.min_y + 2i32, max_sy)))
                     }
                 }
                 z += 1i32
@@ -146,7 +274,8 @@ priv fn spawn_chunk_ok(mut dc: DimContext, reg: AssetRegistry, p: LostCityProfil
     let wx: i32 = cx * 16i32 + 8i32
     let wz: i32 = cz * 16i32 + 8i32
     if !p.spawn_biome.is_empty() {
-        if biome_kind_id(dc_biome(dc, cx, cz)) != p.spawn_biome { return false }
+        dc_note_need(mut dc, cx, cz)
+        if dc_biome_id(dc, cx, cz) != p.spawn_biome { return false }
     } else if !p.spawn_city.is_empty() {
         let want: str = norm_lc_id(p.spawn_city)
         let ok: bool = false
@@ -189,6 +318,21 @@ priv fn spawn_chunk_ok(mut dc: DimContext, reg: AssetRegistry, p: LostCityProfil
             }
             if !hit { return false }
         }
+    }
+    if !p.force_spawn_parts.is_empty() {
+        if !bi.is_city || !bi.has_building { return false }
+        let phit: bool = false
+        let i: u64 = 0u64
+        while i < p.force_spawn_parts.len() {
+            let pi: u32 = find_part_idx(reg, p.force_spawn_parts[i])
+            if pi != NONE_U32 && bi.floor_parts.contains(pi) { phit = true }
+            i += 1u64
+        }
+        if !phit { return false }
+    }
+    if profile_is_floating(p) && !bi.is_city {
+        dc_note_need(mut dc, cx, cz)
+        if dc_height(dc, cx, cz) <= dc.min_y + 2i32 { return false }
     }
     true
 }
