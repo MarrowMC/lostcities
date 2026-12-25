@@ -4,29 +4,22 @@ namespace lostcities
 // bed-portal interaction, Brigadier commands, C2S/S2C networking, and
 // GuiLCConfig hook entrypoints for The Lost Cities (unofficial Marrow port).
 
-priv const EV_SNEAKING: u32 = 1u32 << 0u32
-priv const EV_OFFHAND: u32 = 1u32 << 1u32
 priv const KEY_ESCAPE: u32 = 256u32
+priv const MENU_ACTION_CITIES: u32 = 0x4C43u32
 priv const MAX_SAPLING_TODOS: u64 = 4096u64
-priv const MAX_NBT_TODOS: u64 = 2048u64
-priv const MAX_LOOT_TODOS: u64 = 4096u64
+priv const MAX_LOGGED_LOOT: u32 = 12u32
+priv const MAX_LOGGED_SPAWNERS: u32 = 8u32
+priv const MAX_LOGGED_AVOID: u32 = 8u32
 
-/// Deferred container loot-table write drained on `on_server_tick` (avoids `GAP-LC-00` `be.setChanged()` deadlock inside `HOOK_CHUNK_GEN`).
-pub struct PendingLoot {
-    /// Dimension ID.
-    pub dim: i32
-    /// World X.
-    pub x: i32
-    /// World Y.
-    pub y: i32
-    /// World Z.
-    pub z: i32
-    /// Loot table ID.
-    pub table_id: str
-    /// Deterministic loot seed.
-    pub seed: u64
-    /// Server tick when queued (for bounded retry before unload).
-    pub queued_tick: u64
+/// Returns `true` when `sid` is `minecraft:spawner`.
+priv fn is_spawner_block(st: StateTable, sid: u32) -> bool needs { marrow.WorldRead } {
+    if sid == 0u32 { return false }
+    if st.id_to_base.lookup(sid) is .Some(b) { return b == "minecraft:spawner" }
+    let buf: [u8; 256] = [0u8; 256]
+    let ln: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if ln <= 0i64 || ln > 256i64 { return false }
+    let nm: str = std.text.from_utf8_slice(buf[0u64..ln.to_u64()]) ?? ""
+    state_base_name(nm) == "minecraft:spawner"
 }
 
 /// Returns `true` when `sid` is a vanilla `RandomizableContainer` block state.
@@ -74,18 +67,28 @@ pub struct LiveState {
     pub client_json: str
     /// Deferred sapling-growth queue (`GlobalTodo`).
     pub sapling_todos: Vec<SaplingTodo>
-    /// Deferred non-op block-entity NBT writes (for example furnace coal).
-    pub nbt_todos: Vec<NbtTodo>
-    /// Deferred container loot-table writes (drained on `on_server_tick` after chunk promotion).
-    pub loot_todos: Vec<PendingLoot>
+    /// Cached biome hash -> ID/kind catalog (`GAP-LC-02`).
+    pub biomes: BiomeCatalog
+    /// Pre-hashed `StructureAvoidance` filter (`GAP-LC-06`).
+    pub avoid_set: StructureAvoidSet
+    /// Whether `avoid_set` has merged live datapack structure tags.
+    pub avoid_ready: bool
     /// Recorded edit-mode parts per chunk (`pack_cc(cx, cz)` -> records).
     pub edit_parts: Map<u64, Vec<PartRecord>>
     /// Active part-editing session.
     pub edit_session: EditSession
     /// Monotonic server tick counter.
     pub server_tick: u64
-    /// Whether the one-time `GAP-LC-04` spawner-entity notice has been logged.
-    pub logged_spawner_gap: bool
+    /// Diagnostic log counters (reset per world/profile switch to keep logs crisp).
+    pub logged_loot: u32
+    /// Diagnostic counter for populated spawners logged.
+    pub logged_spawners: u32
+    /// Diagnostic counter for avoided-structure chunks logged.
+    pub logged_avoid: u32
+    /// Whether the `CreateWorldScreen` `More` tab `Cities` button is registered.
+    pub menu_btn_registered: bool
+    /// Whether the client is currently inside a loaded world (guards C2S sync from menus).
+    pub in_world: bool
     /// Client-side `GuiLCConfig` state.
     pub gui: GuiState
 }
@@ -103,12 +106,17 @@ priv fn new_live_state_box() -> std.Box<LiveState> {
         client_profile: "",
         client_json: "",
         sapling_todos: Vec.new<SaplingTodo>(),
-        nbt_todos: Vec.new<NbtTodo>(),
-        loot_todos: Vec.new<PendingLoot>(),
+        biomes: biome_catalog_new(),
+        avoid_set: structure_avoid_from_config(mod_config_default()),
+        avoid_ready: false,
         edit_parts: Map.new<u64, Vec<PartRecord>>(),
         edit_session: edit_session_empty(),
         server_tick: 0u64,
-        logged_spawner_gap: false,
+        logged_loot: 0u32,
+        logged_spawners: 0u32,
+        logged_avoid: 0u32,
+        menu_btn_registered: false,
+        in_world: false,
         gui: gui_state_new(),
     })
 }
@@ -131,6 +139,7 @@ priv fn ensure_assets_and_states(mut ls: LiveState) needs { marrow.Core, marrow.
             }
             ls.assets = move loaded
             ls.states = state_table_new(true)
+            ls.avoid_ready = false
             ls.dims.clear()
         }
     }
@@ -140,6 +149,11 @@ priv fn ensure_assets_and_states(mut ls: LiveState) needs { marrow.Core, marrow.
         if ls.states.missing_count > 0u32 {
             marrow.Core.log(.Warn, "[LostCities] First unresolved blockstate: ${ls.states.first_missing}")
         }
+    }
+    biome_catalog_refresh_live(mut ls.biomes, rev)
+    if !ls.avoid_ready && ls.assets.ready {
+        ls.avoid_set = structure_avoid_load_live(ls.cfg)
+        ls.avoid_ready = true
     }
 }
 
@@ -151,6 +165,10 @@ priv fn dim_bounds_for(dim_id: str) -> (i32, i32, i32) {
 }
 
 priv fn ensure_dim_ctx(mut ls: LiveState, dim: i32) -> u64 needs { marrow.Core, marrow.WorldRead } {
+    ensure_dim_ctx_seed(mut ls, dim, 0u64)
+}
+
+priv fn ensure_dim_ctx_seed(mut ls: LiveState, dim: i32, seed_hint: u64) -> u64 needs { marrow.Core, marrow.WorldRead } {
     let i: u64 = 0u64
     while i < ls.dims.len() {
         if ls.dims[i].dim == dim { return i }
@@ -167,11 +185,14 @@ priv fn ensure_dim_ctx(mut ls: LiveState, dim: i32) -> u64 needs { marrow.Core, 
     } else {
         profile_clone(prof)
     }
-    let seed: u64 = marrow.Core.rng_seed()
+    let raw_seed: u64 = marrow.Core.rng_seed()
+    let seed: u64 = if raw_seed != 0u64 { raw_seed } else { seed_hint }
     let (min_y, h, sea) = dim_bounds_for(dim_id)
     let sm: StreetGenMode = if ls.save.initialized { ls.save.street_mode } else { prof.street_generation_mode }
     let hm: HighwayGenMode = if ls.save.initialized { ls.save.highway_mode } else { prof.highway_generation_mode }
     let dc: DimContext = dim_ctx_new(dim, dim_id, seed, min_y, h, sea, move prof, move out_p, has_out, sm, hm, ls.assets, ls.states)
+    dc.live_oracle = true
+    dc.avoid_flattening = ls.cfg.avoid_flattening
     marrow.Core.log(.Info, "[LostCities] Active profile '$pname' for $dim_id (dim=$dim, seed=$seed, min_y=$min_y, h=$h)")
     let idx: u64 = ls.dims.len()
     ls.dims.push(move dc)
@@ -206,8 +227,40 @@ priv fn ls_load_driver(mut ls: LiveState, dim: i32, cx: i32, cz: i32, min_y: i32
     cd_load_live(mut ls.driver, mut ls.states, dim, cx, cz, min_y, h)
 }
 
-priv fn ls_gen_chunk(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> BuildingInfo {
-    generate_chunk(mut ls.driver, mut ls.dims[di], ls.assets, ls.states, cx, cz)
+priv fn ls_gen_chunk_raw(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> BuildingInfo {
+    generate_chunk_raw(mut ls.driver, mut ls.dims[di], ls.assets, ls.states, cx, cz)
+}
+
+priv fn ls_needs_top_layer(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> bool {
+    chunk_needs_top_layer(mut ls.dims[di], ls.assets, cx, cz)
+}
+
+priv fn ls_gen_chunk_top(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> bool {
+    generate_chunk_top_layer(mut ls.driver, mut ls.dims[di], ls.assets, ls.states, cx, cz)
+}
+
+priv fn ls_flush_sections(mut ls: LiveState, dim: i32, cx: i32, cz: i32) -> (u32, u32, u32) needs { marrow.WorldWrite } {
+    cd_flush_sections(mut ls.driver, ls.states, dim, cx, cz)
+}
+
+priv fn ls_prefetch_oracles(mut ls: LiveState, di: u64, cx: i32, cz: i32) needs { marrow.WorldRead } {
+    prefetch_chunk_oracles(mut ls.dims[di], ls.assets, ls.biomes, cx, cz)
+}
+
+priv fn ls_prefetch_box(mut ls: LiveState, di: u64, cx: i32, cz: i32, r: i32) needs { marrow.WorldRead } {
+    prefetch_box_oracles(mut ls.dims[di], ls.biomes, cx, cz, r)
+}
+
+priv fn ls_prefetch_avoid(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> str needs { marrow.WorldRead } {
+    prefetch_structure_avoidance(mut ls.dims[di], ls.avoid_set, cx, cz)
+}
+
+priv fn ls_find_spawn_chunk(mut ls: LiveState, di: u64) -> Option<(i32, i32, i32)> {
+    find_safe_spawn_chunk(mut ls.dims[di], ls.assets)
+}
+
+priv fn ls_resolve_find_spawn(mut ls: LiveState, di: u64, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    resolve_find_spawn_live(mut ls.dims[di], ls.assets, mut ls.states, x, y, z)
 }
 
 priv fn ls_get_bi(mut ls: LiveState, di: u64, cx: i32, cz: i32) -> BuildingInfo {
@@ -232,10 +285,13 @@ priv fn ls_correct_conn(mut ls: LiveState) {
 }
 
 /// One-time mod initialization hook.
-pub fn on_init() needs { marrow.Core, marrow.Save } {
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Files } {
     let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     sl[0u64].cfg = mod_config_load()
+    sl[0u64].avoid_set = structure_avoid_from_config(sl[0u64].cfg)
+    let disk_n: u32 = load_disk_profiles_live(mut sl[0u64].profiles)
+    if disk_n > 0u32 { marrow.Core.log(.Info, "[LostCities] Loaded $disk_n custom profile(s) from config/lostcities/profiles/.") }
     let cj: str = sl[0u64].cfg.selected_custom_json.clone()
     apply_custom_json(mut sl[0u64], cj)
     let sp: str = sl[0u64].cfg.selected_profile.clone()
@@ -250,7 +306,7 @@ pub fn on_shutdown() needs { marrow.Core } {
 }
 
 /// Live configuration reload hook.
-pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Files } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
@@ -259,6 +315,9 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     let next_cfg: ModConfig = mod_config_load()
     let changed: bool = next_cfg.selected_profile != prev_sp || next_cfg.selected_custom_json != prev_cj
     sl[0u64].cfg = move next_cfg
+    sl[0u64].avoid_set = structure_avoid_from_config(sl[0u64].cfg)
+    sl[0u64].avoid_ready = false
+    let _ = load_disk_profiles_live(mut sl[0u64].profiles)
     if changed {
         let cj: str = sl[0u64].cfg.selected_custom_json.clone()
         apply_custom_json(mut sl[0u64], cj)
@@ -267,15 +326,21 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
 }
 
 /// World-load hook: restores `LCW1` save blob and reloads config/assets.
-pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data, marrow.WorldRead } {
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data, marrow.WorldRead, marrow.Files } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     sl[0u64].cfg = mod_config_load()
     sl[0u64].dims.clear()
     sl[0u64].sapling_todos.clear()
-    sl[0u64].nbt_todos.clear()
-    sl[0u64].loot_todos.clear()
+    sl[0u64].avoid_set = structure_avoid_from_config(sl[0u64].cfg)
+    sl[0u64].avoid_ready = false
+    sl[0u64].logged_loot = 0u32
+    sl[0u64].logged_spawners = 0u32
+    sl[0u64].logged_avoid = 0u32
+    sl[0u64].in_world = true
+    let disk_n: u32 = load_disk_profiles_live(mut sl[0u64].profiles)
+    if disk_n > 0u32 { marrow.Core.log(.Info, "[LostCities] Loaded $disk_n custom profile(s) from config/lostcities/profiles/.") }
     sl[0u64].edit_parts = Map.new<u64, Vec<PartRecord>>()
     sl[0u64].save = world_save_default()
     let empty: [u8; 0] = []
@@ -325,9 +390,18 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
     persist_save(mut sl[0u64])
 }
 
-/// Per-chunk world-generation hook (`HOOK_CHUNK_GEN`).
-pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+/// Staged world-generation hook (`HOOK_CHUNK_DECORATE`):
+/// - `CHUNK_STAGE_RAW_GEN` (`1`): runs `LostCityFeature` before vanilla `applyBiomeDecoration`,
+///   flushes via batched `WorldWrite.write_chunk_sections` (+ `SEC_FLAG_SYNC_POI`), and writes
+///   container loot tables, spawner entities (no `.Admin`), and non-op BE NBT synchronously.
+/// - `CHUNK_STAGE_TOP_LAYER` (`2`): runs `LostCitySphereFeature` (glass domes & monorails)
+///   immediately after vanilla decoration, before lighting and initial mob spawns.
+pub fn on_chunk_decorate() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let ev: marrow.EventContext = marrow.Core.event_context()
+    let stage: u8 = marrow.chunk_gen_stage(ev)
+    if stage != marrow.CHUNK_STAGE_RAW_GEN && stage != marrow.CHUNK_STAGE_TOP_LAYER && stage != marrow.CHUNK_STAGE_FULL {
+        return
+    }
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
@@ -337,18 +411,48 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, 
     if di == std.u64.MAX { return }
     let min_y: i32 = sl[0u64].dims[di].min_y
     let h: i32 = sl[0u64].dims[di].height
-    ls_load_driver(mut sl[0u64], ev.dim, ev.cx, ev.cz, min_y, h)
-    let info: BuildingInfo = ls_gen_chunk(mut sl[0u64], di, ev.cx, ev.cz)
-    let written: u32 = cd_flush_live(sl[0u64].driver, ev.dim, ev.cx, ev.cz)
-    sl[0u64].dims[di].stats.blocks_written += written.to_u64()
 
-    // Assign lazy loot tables to surviving chests/barrels (safe inside HOOK_CHUNK_GEN via #713).
+    if stage == marrow.CHUNK_STAGE_TOP_LAYER {
+        if !dc_uses_spheres(sl[0u64].dims[di]) { return }
+        ls_prefetch_oracles(mut sl[0u64], di, ev.cx, ev.cz)
+        if !ls_needs_top_layer(mut sl[0u64], di, ev.cx, ev.cz) { return }
+        ls_load_driver(mut sl[0u64], ev.dim, ev.cx, ev.cz, min_y, h)
+        if ls_gen_chunk_top(mut sl[0u64], di, ev.cx, ev.cz) {
+            let (bw, sw, pw) = ls_flush_sections(mut sl[0u64], ev.dim, ev.cx, ev.cz)
+            sl[0u64].dims[di].stats.blocks_written += bw.to_u64()
+            sl[0u64].dims[di].stats.sections_written += sw.to_u64()
+            sl[0u64].dims[di].stats.poi_sections += pw.to_u64()
+            if sw > 0u32 { sl[0u64].dims[di].stats.top_chunks += 1u64 }
+        }
+        return
+    }
+
+    // RAW_GENERATION (or FULL in SimHost): prefetch unloaded-chunk heights/biomes and structure refs.
+    let hit_struct: str = ls_prefetch_avoid(mut sl[0u64], di, ev.cx, ev.cz)
+    if !hit_struct.is_empty() && sl[0u64].logged_avoid < MAX_LOGGED_AVOID {
+        sl[0u64].logged_avoid += 1u32
+        marrow.Core.log(.Info, "[LostCities] StructureAvoidance near (${ev.cx}, ${ev.cz}) matched $hit_struct")
+    }
+    ls_prefetch_oracles(mut sl[0u64], di, ev.cx, ev.cz)
+
+    ls_load_driver(mut sl[0u64], ev.dim, ev.cx, ev.cz, min_y, h)
+    let info: BuildingInfo = ls_gen_chunk_raw(mut sl[0u64], di, ev.cx, ev.cz)
+    if stage == marrow.CHUNK_STAGE_FULL && dc_uses_spheres(sl[0u64].dims[di]) {
+        let _ = ls_gen_chunk_top(mut sl[0u64], di, ev.cx, ev.cz)
+    }
+    let (written, secs, poi_secs) = ls_flush_sections(mut sl[0u64], ev.dim, ev.cx, ev.cz)
+    sl[0u64].dims[di].stats.blocks_written += written.to_u64()
+    sl[0u64].dims[di].stats.sections_written += secs.to_u64()
+    sl[0u64].dims[di].stats.poi_sections += poi_secs.to_u64()
+
+    // Assign container loot tables directly on the active ProtoChunk (GAP-LC-00 fixed in #835 + #894).
     let bx: i32 = ev.cx * 16i32
     let bz: i32 = ev.cz * 16i32
     let lrng: JavaRng = jrng_new(chunk_seed(sl[0u64].dims[di].seed, ev.cx, ev.cz, 918273645u64, 123456789u64))
     let no_chest_ch: f32 = sl[0u64].dims[di].profile.chest_without_loot_chance
     let gl: i32 = sl[0u64].dims[di].profile.groundlevel
     let in_sp: bool = dc_uses_spheres(sl[0u64].dims[di]) && !info.outside
+    let bm_id: str = dc_biome_id(sl[0u64].dims[di], ev.cx, ev.cz)
     let i: u64 = 0u64
     while i < sl[0u64].driver.loots.len() {
         if jrng_next_f32(mut lrng) >= no_chest_ch {
@@ -363,36 +467,55 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, 
                 floor: (ly - bi_city_ground(info)) / FLOOR_HEIGHT,
                 floors_below: info.cellars, floors_above: info.floors,
                 part: move pn, below_part: "<none>", building: move bn,
-                biome: "minecraft:plains", cx: ev.cx, cz: ev.cz,
+                biome: bm_id.clone(), cx: ev.cx, cz: ev.cz,
                 is_building: info.has_building, is_sphere: in_sp,
             }
             let tbl: str = condition_pick(sl[0u64].assets, cond, cctx, mut lrng)
             let final_sid: u32 = cd_get(sl[0u64].driver, lx, ly, lz, sl[0u64].states.air)
             if !tbl.is_empty() && is_loot_container_block(final_sid) {
                 let lseed: u64 = jrng_next_u64(mut lrng)
-                if sl[0u64].loot_todos.len() < MAX_LOOT_TODOS {
-                    let qt: u64 = sl[0u64].server_tick
-                    sl[0u64].loot_todos.push(PendingLoot { dim: ev.dim, x: bx + lx, y: ly, z: bz + lz, table_id: move tbl, seed: lseed, queued_tick: qt })
+                let wx: i32 = bx + lx
+                let wz: i32 = bz + lz
+                if marrow.WorldWrite.set_container_loot_table(ev.dim, wx, ly, wz, tbl, lseed) {
                     sl[0u64].dims[di].stats.loot_chests += 1u64
+                    if tbl.starts_with("lostcities:") && sl[0u64].logged_loot < MAX_LOGGED_LOOT {
+                        sl[0u64].logged_loot += 1u32
+                        marrow.Core.log(.Info, "[LostCities] Loot chest at ($wx, $ly, $wz) -> $tbl")
+                    }
                 }
             }
         }
         i += 1u64
     }
 
-    // Track spawners (MOB_SPAWNER is in BlockEntityTypes.OP_ONLY_CUSTOM_DATA; entity assignment waits on GAP-LC-04).
-    if !sl[0u64].driver.spawners.is_empty() {
-        sl[0u64].dims[di].stats.spawners_placed += sl[0u64].driver.spawners.len()
-        if !sl[0u64].logged_spawner_gap {
-            sl[0u64].logged_spawner_gap = true
-            let ex: str = sl[0u64].driver.spawners[0u64].entity_id.clone()
-            marrow.Core.log(.Info, "[LostCities] Placed mob spawner (resolved mob '$ex'); SpawnData write awaits GAP-LC-04 (WorldWrite.set_spawner_entity without Admin cap).")
+    // Populate mob spawners directly without `.Admin` (GAP-LC-04, #894).
+    let srng: JavaRng = jrng_new(chunk_seed(sl[0u64].dims[di].seed, ev.cx, ev.cz, 514229873u64, 881726453u64))
+    i = 0u64
+    while i < sl[0u64].driver.spawners.len() {
+        let lx: i32 = sl[0u64].driver.spawners[i].lx
+        let ly: i32 = sl[0u64].driver.spawners[i].y
+        let lz: i32 = sl[0u64].driver.spawners[i].lz
+        let eid: str = sl[0u64].driver.spawners[i].entity_id.clone()
+        let final_sid: u32 = cd_get(sl[0u64].driver, lx, ly, lz, sl[0u64].states.air)
+        if !eid.is_empty() && is_spawner_block(sl[0u64].states, final_sid) {
+            sl[0u64].dims[di].stats.spawners_placed += 1u64
+            let sseed: u64 = jrng_next_u64(mut srng)
+            let wx: i32 = bx + lx
+            let wz: i32 = bz + lz
+            if marrow.WorldWrite.set_spawner_entity(ev.dim, wx, ly, wz, eid, sseed) {
+                sl[0u64].dims[di].stats.spawners_populated += 1u64
+                if sl[0u64].logged_spawners < MAX_LOGGED_SPAWNERS {
+                    sl[0u64].logged_spawners += 1u32
+                    marrow.Core.log(.Info, "[LostCities] Spawner at ($wx, $ly, $wz) -> $eid")
+                }
+            }
         }
+        i += 1u64
     }
 
-    // Queue non-op block-entity NBT (e.g. furnace coal) and saplings for GlobalTodo on server tick.
+    // Apply non-op block-entity NBT (e.g. furnace coal) synchronously on the active ProtoChunk (#894).
     i = 0u64
-    while i < sl[0u64].driver.nbts.len() && sl[0u64].nbt_todos.len() < MAX_NBT_TODOS {
+    while i < sl[0u64].driver.nbts.len() {
         let ndim: i32 = sl[0u64].driver.nbts[i].dim
         let nx: i32 = sl[0u64].driver.nbts[i].x
         let ny: i32 = sl[0u64].driver.nbts[i].y
@@ -400,20 +523,21 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, 
         let nlen: u64 = sl[0u64].driver.nbts[i].nbt.len()
         let nb: Vec<u8> = Vec.with_capacity<u8>(nlen)
         let k: u64 = 0u64
-        while k < nlen {
-            nb.push(sl[0u64].driver.nbts[i].nbt[k])
-            k += 1u64
+        while k < nlen { nb.push(sl[0u64].driver.nbts[i].nbt[k]); k += 1u64 }
+        if marrow.WorldWrite.set_block_entity_nbt(ndim, nx, ny, nz, 0u32, nb.view_of()) {
+            sl[0u64].dims[di].stats.nbt_written += 1u64
         }
-        sl[0u64].nbt_todos.push(NbtTodo { dim: ndim, x: nx, y: ny, z: nz, nbt: move nb })
         i += 1u64
     }
+
+    // Queue saplings for forced `TreeGrower.growTree` on `on_server_tick` once the 3x3 chunk halo is loaded.
     if sl[0u64].cfg.force_sapling_growth {
         let now: u64 = sl[0u64].server_tick
         i = 0u64
         while i < sl[0u64].driver.saplings.len() && sl[0u64].sapling_todos.len() < MAX_SAPLING_TODOS {
             let sp: LocalPos = sl[0u64].driver.saplings[i]
             if (st_flags(sl[0u64].states, cd_get(sl[0u64].driver, sp.lx, sp.y, sp.lz, 0u32)) & SF_SAPLING) != 0u16 {
-                sl[0u64].sapling_todos.push(SaplingTodo { dim: ev.dim, x: bx + sp.lx, y: sp.y, z: bz + sp.lz, tries_left: 6u8, queued_tick: now })
+                sl[0u64].sapling_todos.push(SaplingTodo { dim: ev.dim, x: bx + sp.lx, y: sp.y, z: bz + sp.lz, tries_left: 2u8, queued_tick: now })
             }
             i += 1u64
         }
@@ -431,7 +555,44 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, 
     }
 }
 
-/// Server tick hook: watches `/reload` `data_revision()` and drains `GlobalTodo` (NBT + sapling growth).
+/// Extended server hook (`.WorldSpawn`, `GAP-LC-05`): overrides `MinecraftServer.setInitialSpawn`
+/// and `PlayerSpawnFinder.findSpawn` for `CavernSpawn`, `SphereSpawn`, `space`/`floating`, and
+/// `spawn*` / `forceSpawn*` profile options.
+pub fn on_world_spawn(ev: marrow.WorldSpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if (ev.flags & marrow.WORLD_SPAWN_FLAG_DEBUG_WORLD) != 0u8 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    ensure_assets_and_states(mut sl[0u64])
+    if !sl[0u64].assets.ready { return }
+    let di: u64 = ensure_dim_ctx_seed(mut sl[0u64], ev.dim, ev.seed)
+    if di == std.u64.MAX { return }
+    let pname: str = sl[0u64].dims[di].profile.name.clone()
+
+    if ev.kind == marrow.WORLD_SPAWN_INITIAL {
+        if !profile_needs_initial_spawn(sl[0u64].dims[di].profile) { return }
+        ls_prefetch_box(mut sl[0u64], di, 0i32, 0i32, 12i32)
+        if ls_find_spawn_chunk(mut sl[0u64], di) is .Some((scx, scz, sy)) {
+            let wx: i32 = scx * 16i32 + 8i32
+            let wz: i32 = scz * 16i32 + 8i32
+            if marrow.WorldWrite.set_world_spawn(ev.dim, wx, sy, wz, 0.0f32, 0.0f32) {
+                marrow.Core.log(.Info, "[LostCities] WorldSpawn INITIAL -> ($wx, $sy, $wz) (dim=${ev.dim}, profile=$pname)")
+            }
+        }
+    } else if ev.kind == marrow.WORLD_SPAWN_FIND {
+        if !profile_needs_find_spawn_override(sl[0u64].dims[di].profile) { return }
+        let cx: i32 = floor_div_i32(ev.x, 16i32)
+        let cz: i32 = floor_div_i32(ev.z, 16i32)
+        ls_prefetch_oracles(mut sl[0u64], di, cx, cz)
+        if ls_resolve_find_spawn(mut sl[0u64], di, ev.x, ev.y, ev.z) is .Some((sx, sy, sz)) {
+            if marrow.WorldWrite.set_world_spawn(ev.dim, sx, sy, sz, 0.0f32, 0.0f32) {
+                marrow.Core.log(.Info, "[LostCities] WorldSpawn FIND -> ($sx, $sy, $sz) (dim=${ev.dim}, profile=$pname)")
+            }
+        }
+    }
+}
+
+/// Server tick hook: watches `/reload` `data_revision()` and drains `GlobalTodo` forced sapling growth.
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
@@ -448,45 +609,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         persist_save(mut sl[0u64])
     }
     let budget: i32 = clamp_i32(sl[0u64].cfg.todo_queue_size, 1i32, 200i32)
-    // Drain deferred container loot tables once chunks are fully promoted (avoids GAP-LC-00).
-    // Verify the block is still a RandomizableContainer because ruins/explosions can replace
-    // a stamped chest before chunk flush, and handleSetContainerLootTable emits
-    // CMD_SERVER_UNHANDLED when targeting a non-container block.
-    if !sl[0u64].loot_todos.is_empty() {
-        let lbudget: i32 = 64i32
-        let lrem: Vec<PendingLoot> = Vec.new<PendingLoot>()
-        while !sl[0u64].loot_todos.is_empty() {
-            let lt_opt: Option<PendingLoot> = try { .Some(sl[0u64].loot_todos.pop()?) } catch { NotFound { .. } => .None }
-            let .Some(lt) = lt_opt else { break }
-            if lbudget > 0i32 {
-                if marrow.WorldRead.is_loaded(lt.dim, floor_div_i32(lt.x, 16i32), floor_div_i32(lt.z, 16i32)) {
-                    lbudget -= 1i32
-                    let cur_sid: u32 = marrow.WorldRead.get_block(lt.dim, lt.x, lt.y, lt.z)
-                    if is_loot_container_block(cur_sid) {
-                        let ok_lt: bool = marrow.WorldWrite.set_container_loot_table(lt.dim, lt.x, lt.y, lt.z, lt.table_id, lt.seed)
-                        if ok_lt && lt.table_id.starts_with("lostcities:") {
-                            marrow.Core.log(.Info, "[LostCities] Loot chest at (${lt.x}, ${lt.y}, ${lt.z}) -> ${lt.table_id}")
-                        }
-                    }
-                } else if now - lt.queued_tick < 200u64 && lrem.len() < MAX_LOOT_TODOS {
-                    lrem.push(move lt)
-                }
-            } else if lrem.len() < MAX_LOOT_TODOS {
-                lrem.push(move lt)
-            }
-        }
-        sl[0u64].loot_todos = move lrem
-    }
-    // Drain non-op BE NBT writes.
-    while budget > 0i32 && !sl[0u64].nbt_todos.is_empty() {
-        let nt_opt: Option<NbtTodo> = try { .Some(sl[0u64].nbt_todos.pop()?) } catch { NotFound { .. } => .None }
-        let .Some(nt) = nt_opt else { break }
-        if marrow.WorldRead.is_loaded(nt.dim, floor_div_i32(nt.x, 16i32), floor_div_i32(nt.z, 16i32)) {
-            let _ = marrow.WorldWrite.set_block_entity_nbt(nt.dim, nt.x, nt.y, nt.z, 0u32, nt.nbt.view_of())
-        }
-        budget -= 1i32
-    }
-    // Drain sapling growth when 3x3 chunk neighborhood is loaded.
+    // Drain forced sapling growth (`TreeGrower.growTree`, GAP-MA-03 / #840) once 3x3 chunk halo is loaded.
     if budget > 0i32 && !sl[0u64].sapling_todos.is_empty() {
         let rem: Vec<SaplingTodo> = Vec.new<SaplingTodo>()
         let i: u64 = 0u64
@@ -508,7 +631,10 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                     budget -= 1i32
                     let cur: u32 = marrow.WorldRead.get_block(st_item.dim, st_item.x, st_item.y, st_item.z)
                     if (st_flags(sl[0u64].states, cur) & SF_SAPLING) != 0u16 {
-                        let _ = marrow.WorldWrite.apply_bonemeal(st_item.dim, st_item.x, st_item.y, st_item.z)
+                        let _ = marrow.WorldWrite.apply_bonemeal_ex(
+                            st_item.dim, st_item.x, st_item.y, st_item.z,
+                            marrow.BONEMEAL_FORCE_SUCCESS | marrow.BONEMEAL_GROW_TREE,
+                        )
                         let after: u32 = marrow.WorldRead.get_block(st_item.dim, st_item.x, st_item.y, st_item.z)
                         if (st_flags(sl[0u64].states, after) & SF_SAPLING) != 0u16 && st_item.tries_left > 1u8 {
                             st_item.tries_left -= 1u8
@@ -527,20 +653,26 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
 }
 
-/// Block interaction hook: handles the classic Lost Cities bed-on-2-diamond-blocks-with-6-skulls portal.
-pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    let ev: marrow.EventContext = marrow.Core.event_context()
-    if ev.player_id == 0u32 || (ev.flags & (EV_SNEAKING | EV_OFFHAND)) != 0u32 { return }
+/// Extended server hook (`.BlockEvent`, `BEV_START_SLEEP`, `GAP-LC-07`): intercepts
+/// `ServerPlayer.startSleepInBed` (after alive, not-sleeping, and vanilla bed-range checks,
+/// and before `setRespawnPosition` or `BedRule` daytime rejection) to trigger the classic
+/// Lost Cities bed-on-2-diamond-blocks-with-6-skulls dimension portal.
+pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(bev) = marrow.WorldWrite.block_event() else { return }
+    if bev.kind != marrow.BEV_START_SLEEP { return }
+    let pid: u32 = (bev.entity_id & 0xFFFF_FFFFu64).to_u32()
+    if pid == 0u32 { return }
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let special: str = sl[0u64].cfg.special_bed_block.clone()
-    let .Some((hx, hy, hz)) = check_portal_bed_live(ev.dim, ev.x, ev.y, ev.z, special) else { return }
+    let .Some((hx, hy, hz)) = check_portal_bed_live(bev.dim, bev.x, bev.y, bev.z, special) else { return }
     marrow.Core.cancel_event()
-    let cur_name: str = read_dim_name(ev.dim)
+    let _ = marrow.WorldWrite.block_event_reply(marrow.BEV_REPLY_CANCEL, 0u32, 0u32)
+    let cur_name: str = read_dim_name(bev.dim)
     let dst_name: str = if cur_name == LOSTCITY_DIM_ID { "minecraft:overworld" } else { LOSTCITY_DIM_ID }
     let .Some(dst_dim) = find_dim_id_by_name(dst_name) else {
-        send_msg(ev.player_id, "Error finding Lost City dimension: $dst_name!")
+        send_msg(pid, "Error finding Lost City dimension: $dst_name!")
         return
     }
     let ty: i32 = clamp_i32(hy + 2i32, 64i32, 240i32)
@@ -548,12 +680,20 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         if marrow.WorldRead.heightmap_y(dst_dim, 0u8, hx, hz) is .Some(sy) {
             ty = clamp_i32(sy + 1i32, 2i32, 250i32)
         }
-    } else if dst_name == LOSTCITY_DIM_ID {
-        ty = 96i32
+    } else {
+        let coords: [i32; 2] = [hx, hz]
+        let out: [marrow.GenColumnSample; 1] = [marrow.gen_column_sample_empty()]
+        if marrow.WorldRead.sample_gen_columns(dst_dim, marrow.HEIGHTMAP_WORLD_SURFACE_WG, marrow.GEN_SAMPLE_FLAG_SKIP_BIOME, coords, mut out) == 1u32 {
+            let base_y: i32 = max_i32(out[0u64].height, out[0u64].sea_level)
+            ty = clamp_i32(base_y + 2i32, 64i32, 248i32)
+        } else if dst_name == LOSTCITY_DIM_ID {
+            ty = 96i32
+        }
     }
     let pos: marrow.Vec3d = marrow.Vec3d { x: hx.to_f64() + 0.5f64, y: ty.to_f64(), z: hz.to_f64() + 0.5f64 }
-    let _ = marrow.WorldWrite.player_teleport(ev.player_id, dst_dim, pos, 0.0f32, 0.0f32)
-    send_msg(ev.player_id, "Teleported to $dst_name.")
+    let _ = marrow.WorldWrite.player_teleport(pid, dst_dim, pos, 0.0f32, 0.0f32)
+    marrow.Core.log(.Info, "[LostCities] BEV_START_SLEEP portal: player=$pid ($hx, $hy, $hz) -> $dst_name y=$ty")
+    send_msg(pid, "Teleported to $dst_name.")
 }
 
 /// Player join hook: syncs active dimension profile name to client.
@@ -636,7 +776,8 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
         match pkt {
             .RetProfile { dim_id, profile } => {
                 if dim_id == "minecraft:overworld" {
-                    sl[0u64].gui.server_profile = move profile
+                    sl[0u64].in_world = true
+            sl[0u64].gui.server_profile = move profile
                 }
             },
             .OpenConfig => {
@@ -647,7 +788,7 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
 }
 
 /// Server-side Brigadier `/lostcities` (and `/lost`) command handler.
-pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net, marrow.Files } {
     let ce: marrow.CommandEvent = marrow.current_command_event()
     let pid: u32 = ce.sender_id
     let ref_pid: u32 = pid
@@ -700,6 +841,9 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 sl[0u64].save.selected_profile = name.clone()
                 sl[0u64].cfg.selected_profile = name.clone()
                 sl[0u64].dims.clear()
+                sl[0u64].logged_loot = 0u32
+                sl[0u64].logged_spawners = 0u32
+                sl[0u64].logged_avoid = 0u32
                 persist_save(mut sl[0u64])
                 marrow.Save.cfg_set("selectedProfile", name)
                 send_msg(pid, "Lost Cities overworld profile set to '$name'.")
@@ -708,8 +852,8 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             }
         },
         .SaveProfile { name } => {
-            if !is_valid_profile_name(name) || name.is_empty() {
-                send_msg(pid, "Invalid profile name '$name'.")
+            if !is_safe_export_stem(name) {
+                send_msg(pid, "Invalid profile name '$name' (allowed: [a-z0-9_-], 1..48 chars, no path traversal).")
                 return
             }
             let cur: str = if sl[0u64].save.selected_profile.is_empty() { "default" } else { sl[0u64].save.selected_profile.clone() }
@@ -718,13 +862,19 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 return
             }
             let js: str = profile_to_json(p, true)
+            let jlen: u64 = js.len()
+            let rc: i32 = save_disk_profile_live(name, js)
+            if rc != marrow.FILES_EXPORT_OK {
+                send_msg(pid, "Failed to write config/lostcities/profiles/$name.json (err=$rc).")
+                return
+            }
             let pcopy: LostCityProfile = profile_clone(p)
             pcopy.name = name.clone()
             pcopy.is_public = true
             profiles_put(mut sl[0u64].profiles, move pcopy)
             sl[0u64].save.saved_profiles.push((name.clone(), js))
             persist_save(mut sl[0u64])
-            send_msg(pid, "Saved profile '$name' in world data (disk export to config/lostcities/profiles awaits GAP-LC-08).")
+            send_msg(pid, "Saved profile '$name' to config/lostcities/profiles/$name.json ($jlen bytes).")
         },
         .Debug => {
             let di: u64 = ensure_dim_ctx(mut sl[0u64], dim)
@@ -732,12 +882,17 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 send_msg(pid, "Chunk ($cx, $cz): Lost Cities disabled in this dimension.")
                 return
             }
+            let _ = ls_prefetch_avoid(mut sl[0u64], di, cx, cz)
+            ls_prefetch_oracles(mut sl[0u64], di, cx, cz)
             let bi: BuildingInfo = ls_get_bi(mut sl[0u64], di, cx, cz)
             let cf: str = fmt_f64(ls_get_cf(mut sl[0u64], di, cx, cz).to_f64())
             let bn: str = if bi.has_building && bi.building_idx != NONE_U32 { sl[0u64].assets.buildings[bi.building_idx.to_u64()].id.clone() } else { "<none>" }
             let mn: str = if multi_is_multi(bi.multi_pos) && bi.multi_idx != NONE_U32 { sl[0u64].assets.multibuildings[bi.multi_idx.to_u64()].id.clone() } else { "<single>" }
             let pn: str = sl[0u64].dims[di].profile.name.clone()
-            send_msg(pid, "LC debug ($cx,$cz) profile=$pn city=${bi.is_city} factor=$cf lvl=${bi.city_level} bldg=$bn multi=$mn floors=${bi.floors} cellars=${bi.cellars} hw=(${bi.highway.x_level},${bi.highway.z_level}) rail=${rail_type_name(bi.rail.kind)}")
+            let gh: i32 = dc_height(sl[0u64].dims[di], cx, cz)
+            let gbm: str = dc_biome_id(sl[0u64].dims[di], cx, cz)
+            let av: str = if bi.direct_avoid { "direct" } else if sl[0u64].dims[di].avoid_adj_oracle.contains(pack_cc(cx, cz)) { "adj" } else { "none" }
+            send_msg(pid, "LC debug ($cx,$cz) profile=$pn city=${bi.is_city} factor=$cf lvl=${bi.city_level} h=$gh biome=$gbm avoid=$av bldg=$bn multi=$mn floors=${bi.floors} cellars=${bi.cellars} hw=(${bi.highway.x_level},${bi.highway.z_level}) rail=${rail_type_name(bi.rail.kind)}")
         },
         .Stats => {
             let di: u64 = ensure_dim_ctx(mut sl[0u64], dim)
@@ -746,7 +901,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 return
             }
             let s: GenStats = sl[0u64].dims[di].stats
-            send_msg(pid, "LC stats: chunks=${s.chunks} city=${s.city_chunks} buildings=${s.building_chunks} blocks=${s.blocks_written} loot=${s.loot_chests} spawners=${s.spawners_placed} missing_states=${sl[0u64].states.missing_count}")
+            send_msg(pid, "LC stats: chunks=${s.chunks} top=${s.top_chunks} city=${s.city_chunks} buildings=${s.building_chunks} sections=${s.sections_written} poi_sec=${s.poi_sections} blocks=${s.blocks_written} loot=${s.loot_chests} spawners=${s.spawners_populated}/${s.spawners_placed} nbt=${s.nbt_written} avoided=${s.avoided_chunks} sampled=${s.sampled_cols} missing_states=${sl[0u64].states.missing_count}")
         },
         .Map => {
             let di: u64 = ensure_dim_ctx(mut sl[0u64], dim)
@@ -754,6 +909,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 send_msg(pid, "Lost Cities disabled in this dimension.")
                 return
             }
+            ls_prefetch_box(mut sl[0u64], di, cx, cz, 12i32)
             let rows: Vec<str> = ls_ascii_map(mut sl[0u64], di, cx, cz)
             let i: u64 = 0u64
             while i < rows.len() {
@@ -772,6 +928,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         send_msg(pid, "Unknown building '$name'.")
         return
     }
+            ls_prefetch_box(mut sl[0u64], di, cx, cz, 16i32)
             let r: i32 = 0i32
             while r <= 40i32 {
                 let dx: i32 = -r
@@ -804,6 +961,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         send_msg(pid, "Unknown part '$name'.")
         return
     }
+            ls_prefetch_box(mut sl[0u64], di, cx, cz, 16i32)
             let r: i32 = 0i32
             while r <= 30i32 {
                 let dx: i32 = -r
@@ -921,19 +1079,68 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             }
         },
         .ExportPart { name } => {
+            if !is_safe_export_stem(name) {
+                send_msg(pid, "Invalid part name '$name' (allowed: [a-z0-9_-], 1..48 chars, no path traversal).")
+                return
+            }
             let ox: i32 = if sl[0u64].edit_session.active { sl[0u64].edit_session.ox } else { cx * 16i32 }
             let oy: i32 = if sl[0u64].edit_session.active { sl[0u64].edit_session.oy } else { py }
             let oz: i32 = if sl[0u64].edit_session.active { sl[0u64].edit_session.oz } else { cz * 16i32 }
             let ys: i32 = if sl[0u64].edit_session.active { sl[0u64].edit_session.y_size } else { 6i32 }
             let js: str = export_part_json_live(dim, ox, oy, oz, ys)
             let blen: u64 = js.len()
+            let rc: i32 = save_exported_part_live("parts", name, js)
+            if rc != marrow.FILES_EXPORT_OK {
+                send_msg(pid, "Failed to write exports/lostcities/parts/$name.json (err=$rc).")
+                return
+            }
             if blen <= MAX_PROFILE_JSON_BYTES {
                 sl[0u64].save.exported_parts.push((name.clone(), js))
                 persist_save(mut sl[0u64])
             }
-            send_msg(pid, "Exported part '$name' ($blen bytes JSON) to world save (disk file write awaits GAP-LC-08).")
+            send_msg(pid, "Exported part '$name' to exports/lostcities/parts/$name.json ($blen bytes).")
         },
-        .Update => send_msg(pid, "Edit-mode datapack disk write awaits GAP-LC-08 (sandboxed JSON export)."),
+        .Update => {
+            let subdir: str = "datapack/data/lostcities/lostcities/parts"
+            let wrote: u32 = 0u32
+            if sl[0u64].edit_session.active {
+                let stem: str = sanitize_part_stem(sl[0u64].edit_session.part_id)
+                let edim: i32 = sl[0u64].edit_session.dim
+                let eox: i32 = sl[0u64].edit_session.ox
+                let eoy: i32 = sl[0u64].edit_session.oy
+                let eoz: i32 = sl[0u64].edit_session.oz
+                let eys: i32 = sl[0u64].edit_session.y_size
+                let js: str = export_part_json_live(edim, eox, eoy, eoz, eys)
+                let rc: i32 = save_exported_part_live(subdir, stem, js)
+                if rc == marrow.FILES_EXPORT_OK {
+                    wrote += 1u32
+                } else {
+                    send_msg(pid, "Failed to write exports/lostcities/$subdir/$stem.json (err=$rc).")
+                }
+            }
+            let rcopy: Vec<(str, i32)> = Vec.new<(str, i32)>()
+            if sl[0u64].edit_parts.get_view(pack_cc(cx, cz)) is .Some(recs) {
+                let ri: u64 = 0u64
+                while ri < recs.len() && ri < 12u64 {
+                    rcopy.push((recs[ri].part_id.clone(), recs[ri].oy))
+                    ri += 1u64
+                }
+            }
+            let ri: u64 = 0u64
+            while ri < rcopy.len() {
+                let stem: str = sanitize_part_stem(rcopy[ri].0)
+                let js: str = export_part_json_live(dim, cx * 16i32, rcopy[ri].1, cz * 16i32, 6i32)
+                if save_exported_part_live(subdir, stem, js) == marrow.FILES_EXPORT_OK {
+                    wrote += 1u32
+                }
+                ri += 1u64
+            }
+            if wrote == 0u32 {
+                send_msg(pid, "No active edit session or tracked parts in chunk ($cx, $cz). Run /lostcities editpart first.")
+            } else {
+                send_msg(pid, "Updated $wrote part JSON file(s) under exports/lostcities/$subdir/.")
+            }
+        },
         .RefreshWorld => {
             sl[0u64].dims.clear()
             send_msg(pid, "Cleared Lost Cities dimension caches.")
@@ -967,16 +1174,48 @@ pub fn on_client_command() needs { marrow.Core } {
     }
 }
 
-/// Screen lifecycle hook: opens `GuiLCConfig` on `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu / MCAT).
-pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+priv fn ls_register_menu_btn(mut ls: LiveState) needs { marrow.Ui } {
+    let active: str = if !ls.client_profile.is_empty() { ls.client_profile.clone() }
+        else { ls.cfg.selected_profile.clone() }
+    let spec: marrow.MenuButtonSpec = build_cities_menu_button_spec(active, MENU_ACTION_CITIES)
+    if marrow.Ui.set_menu_button(spec) {
+        ls.menu_btn_registered = true
+    }
+}
+
+priv fn ls_active_gui_profile(ls: LiveState) -> str {
+    if ls.in_world && !ls.save.selected_profile.is_empty() { ls.save.selected_profile.clone() }
+    else if ls.in_world && !ls.gui.server_profile.is_empty() { ls.gui.server_profile.clone() }
+    else if !ls.client_profile.is_empty() { ls.client_profile.clone() }
+    else { ls.cfg.selected_profile.clone() }
+}
+
+/// Screen lifecycle hook: registers the `CreateWorldScreen` `More` tab `Cities` button (`GAP-LC-03`),
+/// resets stale per-world state when entering `CreateWorldScreen`, and opens `GuiLCConfig` on
+/// `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu / MCAT).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Files } {
     let .Some(ev) = marrow.Ui.screen_event() else { return }
-    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-    let active: str = if !sl[0u64].gui.server_profile.is_empty() { sl[0u64].gui.server_profile.clone() }
-        else if !sl[0u64].client_profile.is_empty() { sl[0u64].client_profile.clone() }
-        else { sl[0u64].cfg.selected_profile.clone() }
+    if !sl[0u64].menu_btn_registered {
+        ls_register_menu_btn(mut sl[0u64])
+    }
+    if ev.screen_kind == marrow.SCREEN_KIND_TITLE || ev.screen_kind == marrow.SCREEN_KIND_CREATE_WORLD {
+        if ev.kind == marrow.SCREEN_EVENT_OPEN_PRE || ev.kind == marrow.SCREEN_EVENT_INIT_POST {
+            sl[0u64].in_world = false
+            sl[0u64].gui.server_profile = ""
+            if ev.screen_kind == marrow.SCREEN_KIND_CREATE_WORLD && ev.kind == marrow.SCREEN_EVENT_OPEN_PRE {
+                sl[0u64].save = world_save_default()
+                sl[0u64].dims.clear()
+                let _ = load_disk_profiles_live(mut sl[0u64].profiles)
+                ls_register_menu_btn(mut sl[0u64])
+            }
+        }
+    }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    let _ = load_disk_profiles_live(mut sl[0u64].profiles)
+    let active: str = ls_active_gui_profile(sl[0u64])
     ls_sync_gui(mut sl[0u64], active)
     if marrow.Ui.open_local_screen_ex(SCREEN_ID_CONFIG, marrow.SCREEN_FLAG_ALLOW_OVER_MENU) {
         sl[0u64].gui.open = true
@@ -985,17 +1224,30 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
     }
 }
 
-/// Client tick hook: processes deferred `GuiLCConfig` opens and tracks screen closure.
-pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Net } {
+/// Client tick hook: registers the `CreateWorldScreen` `Cities` button, handles menu-button clicks,
+/// processes deferred `GuiLCConfig` opens, and tracks screen closure.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Net, marrow.Files } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if !sl[0u64].menu_btn_registered {
+        ls_register_menu_btn(mut sl[0u64])
+    }
+    while marrow.Ui.poll_menu_action() is .Some(aid) {
+        if aid == MENU_ACTION_CITIES {
+            let _ = load_disk_profiles_live(mut sl[0u64].profiles)
+            let active: str = ls_active_gui_profile(sl[0u64])
+            ls_sync_gui(mut sl[0u64], active)
+            sl[0u64].gui.open = true
+            sl[0u64].gui.saw_open = false
+            sl[0u64].gui.grace_ticks = 10u8
+            marrow.Core.log(.Info, "[LostCities] Opened GuiLCConfig from CreateWorldScreen More tab.")
+        }
+    }
     if sl[0u64].gui.pending_open {
         sl[0u64].gui.pending_open = false
-        let active: str = if !sl[0u64].save.selected_profile.is_empty() { sl[0u64].save.selected_profile.clone() }
-            else if !sl[0u64].gui.server_profile.is_empty() { sl[0u64].gui.server_profile.clone() }
-            else if !sl[0u64].client_profile.is_empty() { sl[0u64].client_profile.clone() }
-            else { sl[0u64].cfg.selected_profile.clone() }
+        let _ = load_disk_profiles_live(mut sl[0u64].profiles)
+        let active: str = ls_active_gui_profile(sl[0u64])
         ls_sync_gui(mut sl[0u64], active)
         if marrow.Ui.open_local_screen(SCREEN_ID_CONFIG) {
             sl[0u64].gui.open = true
@@ -1019,8 +1271,13 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Net 
             sl[0u64].cfg.selected_custom_json = js.clone()
             marrow.Save.cfg_set("selectedProfile", sel)
             marrow.Save.cfg_set("selectedCustomJson", js)
-            let pkt: Vec<u8> = encode_c2s_set_profile(sel, js)
-            let _ = marrow.Net.send_server(chan_c2s(), pkt.view_of())
+            ls_register_menu_btn(mut sl[0u64])
+            if sl[0u64].in_world {
+                let pkt: Vec<u8> = encode_c2s_set_profile(sel, js)
+                let _ = marrow.Net.send_server(chan_c2s(), pkt.view_of())
+            } else {
+                marrow.Core.log(.Info, "[LostCities] Selected pre-world profile '${if sel.is_empty() { "disabled" } else { sel }}'.")
+            }
         }
         sl[0u64].gui.open = false
         let _ = marrow.Ui.close_local_screen()
@@ -1058,6 +1315,8 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input } {
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     if !sl[0u64].gui.open {
+        let active: str = ls_active_gui_profile(sl[0u64])
+        ls_sync_gui(mut sl[0u64], active)
         sl[0u64].gui.open = true
         sl[0u64].gui.saw_open = true
     }

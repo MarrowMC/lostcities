@@ -5,7 +5,7 @@ Mod {
     name: "The Lost Cities (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Generates sprawling abandoned cities with buildings, multibuildings, streets, parks, highways, bridges, subways, corridors, ruins, explosions, biospheres, and the Lost City dimension. Unofficial Marrow port of McJtyMods/LostCities (26.4-13.0.1)."
@@ -25,8 +25,9 @@ Mod {
     ]
     has_config_screen: true
     update_checker: false
+    include_c_tags: true
     namespaces: ["lostcities"]
-    caps: [.WorldRead, .WorldWrite, .Gen, .Input, .Hud, .Assets, .Net, .Save]
+    caps: [.WorldRead, .WorldWrite, .Gen, .Input, .Hud, .Assets, .Net, .Save, .Files]
     hooks: [
         .Init,
         .Shutdown,
@@ -34,10 +35,11 @@ Mod {
         .ServerTick,
         .Hud2d,
         .Input,
-        .ChunkGen,
+        .ChunkDecorate,
+        .WorldSpawn,
         .PlayerJoin,
         .PlayerLeave,
-        .BlockInteract,
+        .BlockEvent,
         .WorldLoad,
         .WorldSave,
         .NetC2s,
@@ -160,7 +162,7 @@ Mod {
                         Arg { name: "name", kind: .Word, perm_level: 3, executable: true }
                     ]
                 },
-                Literal { name: "update", perm_level: 1, executable: true },
+                Literal { name: "update", perm_level: 2, executable: true },
                 Literal { name: "refreshworld", perm_level: 1, executable: true },
                 Literal { name: "revert", perm_level: 1, executable: true },
                 Literal {

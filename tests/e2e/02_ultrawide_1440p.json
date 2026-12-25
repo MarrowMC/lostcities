@@ -31,11 +31,12 @@
     "Command failed (result=0): /execute",
     "Command failed (result=0): /lostcities",
     "Command failed (result=0): /lost",
-    "BLOCK_CHANGE_RING_FULL",
     "Empty height range:",
     "Can't keep up!",
     "HOOK_REENTRY_SKIPPED",
-    "Failed to enumerate Processes. Error code: 24"
+    "Failed to enumerate Processes. Error code: 24",
+    "Command failed (result=0): /locate",
+    "Command failed (result=0): /data"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -66,9 +67,11 @@
   },
   "world": {
     "name": "lostcities_e2e_02",
-    "preset": "superflat",
+    "preset": "default",
+    "generate_structures": true,
     "mode": "creative",
     "cheats": true,
+    "difficulty": "peaceful",
     "time": 4500,
     "weather": "clear"
   },
@@ -339,6 +342,30 @@
       "body": {
         "type": "cmd",
         "text": "/lostcities stats"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities debug"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p at @s run locate structure #minecraft:village"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p at @s run locate biome minecraft:desert"
       }
     },
     {

@@ -349,7 +349,7 @@ test "bed_portal_coords_codec_corruption_and_spoofed_c2s" {
     // Command parser + permission levels.
     assert lc_cmd_perm(parse_lc_command("/lostcities debug", 0i32, 70i32, 0i32)) == 0u8
     assert lc_cmd_perm(parse_lc_command("/lost stats", 0i32, 70i32, 0i32)) == 0u8
-    assert lc_cmd_perm(parse_lc_command("/lostcities update", 0i32, 70i32, 0i32)) == 1u8
+    assert lc_cmd_perm(parse_lc_command("/lostcities update", 0i32, 70i32, 0i32)) == 2u8
     assert lc_cmd_perm(parse_lc_command("/lostcities profile ancient", 0i32, 70i32, 0i32)) == 2u8
     assert lc_cmd_perm(parse_lc_command("/lostcities createpart lostcities:b_top ~ ~ ~", 10i32, 70i32, 20i32)) == 3u8
     assert parse_lc_command("/other foo", 0i32, 0i32, 0i32) is .NotOurs
@@ -452,4 +452,218 @@ test "predefined_city_and_dimension_profile_resolution" {
     assert resolve_dim_profile_name(cfg, profs, "lostcities:lostcity", "", "") == "biosphere"
     assert resolve_dim_profile_name(cfg, profs, "minecraft:overworld", "", "") == ""
     assert resolve_dim_profile_name(cfg, profs, "minecraft:overworld", "atlantis", "default") == "atlantis"
+}
+
+test "staged_raw_and_top_layer_match_and_flush_sections_poi" {
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    let bp: LostCityProfile = profiles_get(profs, "biosphere") ?? profile_default("biosphere", true)
+    let bw: LostCityProfile = profiles_get(profs, "bio_wasteland") ?? profile_default("bio_wasteland", false)
+    let dc: DimContext = dim_ctx_new(0i32, "lostcities:lostcity", 12345u64, 0i32, 256i32, 63i32, move bp, move bw, true, .HierarchicalGridV1, .Legacy, reg, st)
+    // Find an enabled sphere center and verify TOP_LAYER runs separately after RAW_GEN.
+    let scx: i32 = 8i32
+    let scz: i32 = 8i32
+    let gx: i32 = 0i32
+    let found: bool = false
+    while gx < 6i32 && !found {
+        let gz: i32 = 0i32
+        while gz < 6i32 && !found {
+            let sp: CitySphere = get_city_sphere(mut dc, reg, gx * 16i32 + 8i32, gz * 16i32 + 8i32)
+            if sp.enabled { scx = sp.center_cx; scz = sp.center_cz; found = true }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found
+    let cd: ChunkDriver = cd_new()
+    cd_fill_flat(mut cd, st, 0i32, 256i32, 68i32)
+    let _ = generate_chunk_raw(mut cd, mut dc, reg, st, scx, scz)
+    let raw_diff: u32 = cd_diff_count(cd)
+    assert chunk_needs_top_layer(mut dc, reg, scx, scz)
+    assert generate_chunk_top_layer(mut cd, mut dc, reg, st, scx, scz)
+    assert cd_diff_count(cd) > raw_diff
+
+    // Verify cd_flush_sections preserves unchanged cells and sets SEC_FLAG_SYNC_POI on SF_POI blocks.
+    let sim = marrow.sim_new()
+    let poi_sid: u32 = st_lookup(st, "minecraft:barrel")
+    let test_poi: u32 = if poi_sid != st.air { poi_sid } else { 200u32 }
+    st.flags[test_poi.to_u64()] = SF_KNOWN | SF_POI
+    let cd2: ChunkDriver = cd_new()
+    cd_fill_flat(mut cd2, st, -64i32, 384i32, 64i32)
+    cd_set(mut cd2, 3i32, 65i32, 2i32, test_poi)
+    cd_set(mut cd2, 4i32, 65i32, 2i32, st.stone)
+    provide { marrow.SimHost(sim) } {
+        let (bw_n, sw_n, pw_n) = cd_flush_sections(mut cd2, st, 0i32, 1i32, -2i32)
+        assert bw_n == 2u32 && sw_n == 1u32 && pw_n == 1u32
+        assert marrow.WorldRead.get_block(0i32, 19i32, 65i32, -30i32) == test_poi
+        assert marrow.WorldRead.get_block(0i32, 20i32, 65i32, -30i32) == st.stone
+        // Also verify zero-diff flush writes 0 sections.
+        let cd3: ChunkDriver = cd_new()
+        cd_fill_flat(mut cd3, st, -64i32, 384i32, 64i32)
+        let (z0, z1, z2) = cd_flush_sections(mut cd3, st, 0i32, 0i32, 0i32)
+        assert z0 == 0u32 && z1 == 0u32 && z2 == 0u32
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_sample_gen_columns_and_biome_catalog" {
+    let bc: BiomeCatalog = biome_catalog_new()
+    assert classify_biome_id("minecraft:deep_cold_ocean").code == 4u8
+    assert classify_biome_id("minecraft:warm_ocean").code == 3u8
+    assert classify_biome_id("minecraft:frozen_river").code == 5u8
+    assert classify_biome_id("minecraft:snowy_beach").code == 6u8
+    assert classify_biome_id("minecraft:eroded_badlands").code == 2u8
+    assert classify_biome_id("minecraft:desert").code == 1u8
+    assert classify_biome_id("minecraft:the_void").code == 7u8
+
+    let sim = marrow.sim_new()
+    marrow.sim_set_gen_column(sim, 0i32, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 8i32, 8i32,
+        marrow.GenColumnSample { height: 92i32, sea_level: 63i32, biome_hash: prim.id_hash_full("minecraft:desert") })
+    marrow.sim_set_gen_column(sim, 0i32, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 24i32, 8i32,
+        marrow.GenColumnSample { height: 38i32, sea_level: 63i32, biome_hash: prim.id_hash_full("minecraft:deep_ocean") })
+    marrow.sim_set_gen_column(sim, 0i32, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, -8i32, 8i32,
+        marrow.GenColumnSample { height: 70i32, sea_level: 63i32, biome_hash: prim.id_hash_full("minecraft:savanna") })
+
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let p: LostCityProfile = profile_default("default", true)
+    let po: LostCityProfile = profile_clone(p)
+    let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 77u64, -64i32, 384i32, 63i32, move p, move po, false, .HierarchicalGridV1, .Legacy, reg, st)
+    provide { marrow.SimHost(sim) } {
+        let keys: [u64; 3] = [pack_cc(0i32, 0i32), pack_cc(1i32, 0i32), pack_cc(-1i32, 0i32)]
+        let n: u32 = sample_chunk_keys_live(mut dc, bc, keys)
+        assert n == 3u32
+        assert dc_height(dc, 0i32, 0i32) == 92i32 && dc_biome(dc, 0i32, 0i32).code == 1u8
+        assert dc_height(dc, 1i32, 0i32) == 38i32 && dc_biome(dc, 1i32, 0i32).code == 4u8
+        assert dc_biome_id(dc, -1i32, 0i32) == "minecraft:savanna"
+        // Extreme fuzz chunk coord does not overflow i32 and terminates cleanly.
+        let bad: [u64; 1] = [pack_cc(2_000_000_000i32, -2_000_000_000i32)]
+        let _ = sample_chunk_keys_live(mut dc, bc, bad)
+        assert dc_height(dc, 2_000_000_000i32, -2_000_000_000i32) == dc.profile.groundlevel
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_structure_avoidance_direct_and_adjacent_ring" {
+    let sim = marrow.sim_new()
+    let vh: [u64; 1] = [prim.id_hash_full("minecraft:village_plains")]
+    marrow.sim_set_chunk_structure_refs(sim, 0i32, 2i32, 3i32, vh)
+    let cfg: ModConfig = mod_config_default()
+    let sa: StructureAvoidSet = structure_avoid_from_config(cfg)
+    assert structure_avoid_enabled(sa)
+
+    let reg: AssetRegistry = build_mini_assets()
+    let st: StateTable = state_table_new(false)
+    st_init_synth(mut st, reg)
+    let profs: ProfileRegistry = profiles_standard()
+    let p: LostCityProfile = profiles_get(profs, "onlycities") ?? profile_default("onlycities", true)
+    let po: LostCityProfile = profile_clone(p)
+    let dc: DimContext = dim_ctx_new(0i32, "minecraft:overworld", 42u64, -64i32, 384i32, 63i32, move p, move po, false, .HierarchicalGridV1, .Legacy, reg, st)
+    provide { marrow.SimHost(sim) } {
+        let hit: str = prefetch_structure_avoidance(mut dc, sa, 2i32, 3i32)
+        assert hit == "minecraft:village_plains"
+        let c_dir: ChunkChars = get_chunk_chars(mut dc, reg, 2i32, 3i32)
+        let c_adj: ChunkChars = get_chunk_chars(mut dc, reg, 3i32, 3i32)
+        let c_far: ChunkChars = get_chunk_chars(mut dc, reg, 6i32, 3i32)
+        assert !c_dir.is_city && c_dir.direct_avoid
+        assert !c_adj.is_city && !c_adj.direct_avoid
+        assert c_far.is_city && !c_far.direct_avoid
+    }
+    marrow.sim_close(move sim)
+}
+
+test "spawn_policy_and_world_spawn_and_spawner_simhost" {
+    let profs: ProfileRegistry = profiles_standard()
+    let bp: LostCityProfile = profiles_get(profs, "biosphere") ?? profile_default("biosphere", true)
+    let cp: LostCityProfile = profiles_get(profs, "cavern") ?? profile_default("cavern", true)
+    let dp: LostCityProfile = profiles_get(profs, "default") ?? profile_default("default", true)
+    assert profile_uses_sphere_interior_spawn(bp) && profile_needs_initial_spawn(bp) && profile_needs_find_spawn_override(bp)
+    assert profile_needs_initial_spawn(cp) && profile_needs_find_spawn_override(cp)
+    assert !profile_needs_find_spawn_override(dp)
+
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        assert marrow.WorldWrite.set_spawner_entity(0i32, 10i32, 72i32, 10i32, "minecraft:blaze", 99u64)
+        assert marrow.WorldWrite.set_world_spawn(0i32, 128i32, 72i32, 128i32, 0.0f32, 0.0f32)
+        let _ = marrow.WorldWrite.apply_bonemeal_ex(0i32, 10i32, 72i32, 11i32, marrow.BONEMEAL_FORCE_SUCCESS | marrow.BONEMEAL_GROW_TREE)
+        // Debug-world WorldSpawnEvent is ignored cleanly without trapping even before assets load.
+        on_init()
+        on_world_spawn(marrow.WorldSpawnEvent {
+            kind: marrow.WORLD_SPAWN_INITIAL, flags: marrow.WORLD_SPAWN_FLAG_DEBUG_WORLD,
+            dim: 0i32, x: 8i32, y: 64i32, z: 8i32, seed: 123u64,
+        })
+        on_world_spawn(marrow.WorldSpawnEvent {
+            kind: marrow.WORLD_SPAWN_FIND, flags: 0u8,
+            dim: 0i32, x: 8i32, y: 64i32, z: 8i32, seed: 123u64,
+        })
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_files_profile_roundtrip_export_and_traversal_refusal" {
+    assert is_safe_export_stem("demo_atlantis")
+    assert is_safe_export_stem("my-city-01")
+    assert !is_safe_export_stem("")
+    assert !is_safe_export_stem("..")
+    assert !is_safe_export_stem("../escape")
+    assert !is_safe_export_stem("a/b")
+    assert !is_safe_export_stem("a\\b")
+    assert !is_safe_export_stem("con")
+    assert !is_safe_export_stem("nul")
+    assert !is_safe_export_stem("com1")
+    assert !is_safe_export_stem("lpt9")
+    assert sanitize_part_stem("lostcities:building1_1") == "building1_1"
+    assert sanitize_part_stem("custom_-2_5") == "custom_-2_5"
+    assert sanitize_part_stem("../CON") == "___con"
+
+    let sim = marrow.sim_new()
+    let profs: ProfileRegistry = profiles_standard()
+    let ap: LostCityProfile = profiles_get(profs, "atlantis") ?? profile_default("atlantis", true)
+    let js: str = profile_to_json(ap, true)
+    provide { marrow.SimHost(sim) } {
+        // Save and reload custom profile via Files.write_config_json + Files.list + Files.read.
+        assert save_disk_profile_live("my_atlantis", js) == marrow.FILES_EXPORT_OK
+        let fresh: ProfileRegistry = profiles_standard()
+        assert profiles_get(fresh, "my_atlantis").is_none()
+        let n: u32 = load_disk_profiles_live(mut fresh)
+        assert n == 1u32
+        let loaded_opt: Option<LostCityProfile> = profiles_get(fresh, "my_atlantis")
+        assert loaded_opt is .Some
+        if loaded_opt is .Some(lp) {
+            assert lp.is_public && lp.sealevel == ap.sealevel && lp.groundlevel == ap.groundlevel
+        }
+        // Export part JSON and verify host + helper traversal refusal.
+        assert save_exported_part_live("parts", "demo_wall", "{\"xsize\":16}") == marrow.FILES_EXPORT_OK
+        assert save_disk_profile_live("../escape", js) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert save_exported_part_live("parts", "../escape", "{}") == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert marrow.Files.write_config_json("../escape.json", "{}") == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert marrow.Files.write_config_json("profiles/nope.txt", "{}") == marrow.FILES_EXPORT_ERR_BAD_EXT
+        assert marrow.Files.write_export("../escape.json", "{}") == marrow.FILES_EXPORT_ERR_BAD_PATH
+    }
+    marrow.sim_close(move sim)
+}
+
+test "create_world_more_tab_button_spec_and_block_event_noop" {
+    let s0: marrow.MenuButtonSpec = build_cities_menu_button_spec("", 0x4C43u32)
+    assert s0.target == marrow.MENU_TARGET_CREATE_WORLD_MORE
+    assert s0.placement == marrow.MENU_PLACE_FULL_ROW_AFTER_ICONS
+    assert s0.open_screen_id == SCREEN_ID_CONFIG
+    assert s0.label == "Cities"
+    assert s0.sprite_enabled == "lostcities:icon/cities"
+    let s1: marrow.MenuButtonSpec = build_cities_menu_button_spec("biosphere", 0x4C43u32)
+    assert s1.label == "Cities: biosphere"
+
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        assert marrow.Ui.set_menu_button(s0)
+        // on_block_event cleanly no-ops when no BEV_START_SLEEP is active.
+        on_init()
+        on_block_event()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
 }

@@ -31,7 +31,6 @@
     "Command failed (result=0): /execute",
     "Command failed (result=0): /lostcities",
     "Command failed (result=0): /lost",
-    "BLOCK_CHANGE_RING_FULL",
     "Empty height range:",
     "Can't keep up!",
     "HOOK_REENTRY_SKIPPED",
@@ -234,6 +233,36 @@
       "expect_status": 200,
       "expect_content_type": "image/png",
       "save": "19_reloaded_no_ghost_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities saveprofile demo_disk"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/save-all flush"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
     }
   ],
   "assertions": [
@@ -251,6 +280,68 @@
       "type": "state_eq",
       "field": "quarantined_count",
       "value": 0
+    }
+  ],
+  "relaunch": true,
+  "reload_steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 25000,
+      "poll_ms": 100
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities profile"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities profile demo_disk"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities profile"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
     }
   ]
 }

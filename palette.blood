@@ -358,30 +358,11 @@ pub fn st_ensure_classified_live(mut st: StateTable, sid: u32) needs { marrow.Wo
 
 priv fn resolve_raw_live(mut st: StateTable, spec: str) -> Option<u32> needs { marrow.WorldRead } {
     if st.by_name.lookup(spec) is .Some(id) { return .Some(id) }
+    // WorldRead.block_state_id resolves full and partial property strings directly (Marrow #838).
     if marrow.WorldRead.block_state_id(spec) is .Some(id) {
         st.by_name.insert(spec.clone(), id)
         st_ensure_classified_live(mut st, id)
         return .Some(id)
-    }
-    if spec.contains("[") {
-        let base: str = state_base_name(spec)
-        let def_c: str = ""
-        if st.default_canon.lookup(base) is .Some(dc) {
-            def_c = dc
-        } else if marrow.WorldRead.block_state_id(base) is .Some(def_id) {
-            def_c = read_state_name_live(def_id)
-            if !def_c.is_empty() {
-                st.default_canon.insert(base.clone(), def_c.clone())
-            }
-        }
-        if !def_c.is_empty() {
-            let merged: str = merge_state_props(def_c, spec)
-            if marrow.WorldRead.block_state_id(merged) is .Some(id) {
-                st.by_name.insert(spec.clone(), id)
-                st_ensure_classified_live(mut st, id)
-                return .Some(id)
-            }
-        }
     }
     .None
 }

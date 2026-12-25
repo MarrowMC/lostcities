@@ -31,11 +31,15 @@
     "Command failed (result=0): /execute",
     "Command failed (result=0): /lostcities",
     "Command failed (result=0): /lost",
-    "BLOCK_CHANGE_RING_FULL",
     "Empty height range:",
     "Can't keep up!",
     "HOOK_REENTRY_SKIPPED",
-    "Failed to enumerate Processes. Error code: 24"
+    "Failed to enumerate Processes. Error code: 24",
+    "Command failed (result=0): /data",
+    "Command failed (result=0): /locate",
+    "Incorrect argument for command",
+    "Unknown or incomplete command",
+    "Found no elements matching respawn"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -66,9 +70,10 @@
   },
   "world": {
     "name": "lostcities_e2e_01",
-    "preset": "superflat",
+    "preset": "deep_flat",
     "mode": "creative",
     "cheats": true,
+    "difficulty": "peaceful",
     "time": 4500,
     "weather": "clear"
   },
@@ -862,6 +867,22 @@
     },
     {
       "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/data get block 3972 120 3997 LootTable"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p at @s run locate poi #minecraft:acquirable_job_site"
+      }
+    },
+    {
+      "method": "POST",
       "path": "/wait",
       "body": {
         "ticks": 12
@@ -1238,6 +1259,94 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/lostcities editpart"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities update"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities revert"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities saveprofile ../escape"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities saveprofile .."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities saveprofile con"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities exportpart ../escape"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities exportpart .."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities exportpart nul"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities profile demo_atlantis"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities profile"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/lostcities profile onlycities"
       }
     },
@@ -1509,6 +1618,22 @@
       }
     },
     {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/data get entity @p respawn"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/data get entity @p SleepTimer"
+      }
+    },
+    {
       "method": "GET",
       "path": "/screenshot?stage=final",
       "expect_status": 200,
@@ -1520,7 +1645,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute as @p at @s run tp @s 44 138 46 -45 26"
+        "text": "/execute as @p at @s run tp @s 38 142 295 -45 26"
       }
     },
     {
@@ -1691,7 +1816,23 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute as @p at @s run tp @s 106 96 108 -45 18"
+        "text": "/execute as @p at @s run locate biome minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities locate lostcities:building1"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p at @s run tp @s 98 104 355 -45 22"
       }
     },
     {
