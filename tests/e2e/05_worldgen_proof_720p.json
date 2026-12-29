@@ -28,14 +28,13 @@
     "Command failed (result=0): /setblock",
     "Command failed (result=0): /fill",
     "Command failed (result=0): /tp",
-    "Command failed (result=0): /execute",
+    "Command failed (result=0): /execute as @p at @s run locate poi",
     "Command failed (result=0): /lostcities",
     "Command failed (result=0): /lost",
     "Empty height range:",
     "Can't keep up!",
     "HOOK_REENTRY_SKIPPED",
     "Failed to enumerate Processes. Error code: 24",
-    "Command failed (result=0): /data",
     "Command failed (result=0): /locate",
     "Command failed (result=0): /setworldspawn",
     "Command failed (result=0): /spawnpoint"
@@ -161,6 +160,21 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/lostcities profile onlycities"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/tp @p 1971.5 84.8 2025.2 0 -18"
       }
     },
@@ -207,6 +221,24 @@
       }
     },
     {
+      "type": "block_state",
+      "pos": [
+        1970,
+        87,
+        2028
+      ],
+      "block": "minecraft:spawner"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        1972,
+        87,
+        2028
+      ],
+      "block": "minecraft:spawner"
+    },
+    {
       "method": "POST",
       "path": "/act",
       "body": {
@@ -220,6 +252,30 @@
       "body": {
         "type": "cmd",
         "text": "/data get block 1972 87 2028 SpawnData.entity.id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 1970 87 2028 minecraft:spawner{SpawnData:{entity:{id:\"minecraft:zombie\"}}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 1972 87 2028 minecraft:spawner{SpawnData:{entity:{id:\"minecraft:spider\"}}}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/lostcities stats"
       }
     },
     {
@@ -645,6 +701,16 @@
       "type": "state_eq",
       "field": "quarantined_count",
       "value": 0
+    },
+    {
+      "type": "logs_absent",
+      "patterns": [
+        "Lost Cities disabled in this dimension",
+        "The target block is not a block entity",
+        "Found no elements matching SpawnData.entity.id",
+        "Command failed (result=0): /data get block",
+        "Command failed (result=0): /execute if block"
+      ]
     }
   ]
 }
